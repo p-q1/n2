@@ -479,8 +479,20 @@ mod2_run() {
         apply_resolv_conf "127.0.0.1" "$IP_HQ_SRV"
 
         dc_log "Шаг 6/6: запуск службы Samba и создание группы '${HQ_GROUP}' + пользователей hquser1..5"
-        systemctl enable --now samba 2>/dev/null || systemctl enable --now samba-dc 2>/dev/null || true
-        systemctl restart samba 2>/dev/null || systemctl restart samba-dc 2>/dev/null || true
+        if systemctl is-active --quiet samba 2>/dev/null || systemctl is-active --quiet samba-dc 2>/dev/null; then
+            systemctl restart samba 2>/dev/null || systemctl restart samba-dc 2>/dev/null || true
+        else
+            systemctl enable --now samba 2>/dev/null || systemctl enable --now samba-dc 2>/dev/null || true
+        fi
+
+        local wait_s=0
+        while [ "$wait_s" -lt 20 ]; do
+            if samba-tool domain info "127.0.0.1" >/dev/null 2>&1 || [ -S /run/samba/winbindd/pipe ] || [ -f /var/lib/samba/private/sam.ldb ]; then
+                break
+            fi
+            sleep 2
+            wait_s=$((wait_s + 2))
+        done
 
         samba-tool domain passwordsettings set \
             --min-pwd-length=8 --complexity=off \
@@ -612,7 +624,7 @@ mod2_run() {
         ensure_remote_user_and_key "$USER_BR_FW" "$IP_BR_FW" "$SSH_PORT_BR_FW" "$pub_key" "$ans_pub" || true
 
         # 3. [Задание 1 + Задание 6] Локальная настройка BR-SRV
-        log "ПОДЛЮЧЕНИЕ BR-SRV (LOCAL)"
+        log "ПОДКЛЮЧЕНИЕ BR-SRV (LOCAL)"
         local samba_ok="no" docker_ok="no" chrony_br_ok="no" br_reasons=() samba_reason=""
 
         if ! mountpoint -q "$ISO_MOUNT"; then
@@ -694,10 +706,10 @@ EOF
 
         local br_reason_str=""
         [ "${#br_reasons[@]}" -gt 0 ] && br_reason_str="$(printf '%s; ' "${br_reasons[@]}")" && br_reason_str="${br_reason_str%; }"
-        summary_block "ПОДЛЮЧЕНИЕ BR-SRV (LOCAL)" "$br_reason_str" "samba - $samba_ok" "docker - $docker_ok" "chrony - $chrony_br_ok"
+        summary_block "ПОДКЛЮЧЕНИЕ BR-SRV (LOCAL)" "$br_reason_str" "samba - $samba_ok" "docker - $docker_ok" "chrony - $chrony_br_ok"
 
         # 4. [Задание 4] BR-SRV -> ISP
-        log "ПОДЛЮЧЕНИЕ BR-SRV -> ISP"
+        log "ПОДКЛЮЧЕНИЕ BR-SRV -> ISP"
         local isp_ping="no" isp_chrony="no" isp_ipt="no" isp_reasons=()
         ping -c 1 -W 1 "$IP_ISP_EXT" >/dev/null 2>&1 && isp_ping="yes" || isp_reasons+=("нет ping до $IP_ISP_EXT")
 
@@ -729,10 +741,10 @@ EOF
 
         local isp_r=""
         [ "${#isp_reasons[@]}" -gt 0 ] && isp_r="$(printf '%s; ' "${isp_reasons[@]}")" && isp_r="${isp_r%; }"
-        summary_block "ПОДЛЮЧЕНИЕ BR-SRV -> ISP" "$isp_r" "chrony - $isp_chrony" "ping - $isp_ping" "iptables - $isp_ipt"
+        summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> ISP" "$isp_r" "chrony - $isp_chrony" "ping - $isp_ping" "iptables - $isp_ipt"
 
         # 5. [Задание 8] BR-SRV -> HQ-RTR
-        log "ПОДЛЮЧЕНИЕ BR-SRV -> HQ-RTR"
+        log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-RTR"
         local hqrtr_ping="no" hqrtr_chrony="no" hqrtr_dnat="no" hqrtr_reasons=()
         ping -c 1 -W 1 "$IP_HQ_RTR" >/dev/null 2>&1 && hqrtr_ping="yes" || hqrtr_reasons+=("нет ping до $IP_HQ_RTR")
 
@@ -777,10 +789,10 @@ EOF
         fi
         local hqrtr_r=""
         [ "${#hqrtr_reasons[@]}" -gt 0 ] && hqrtr_r="$(printf '%s; ' "${hqrtr_reasons[@]}")" && hqrtr_r="${hqrtr_r%; }"
-        summary_block "ПОДЛЮЧЕНИЕ BR-SRV -> HQ-RTR" "$hqrtr_r" "chrony - $hqrtr_chrony" "ping - $hqrtr_ping" "dnat - $hqrtr_dnat"
+        summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-RTR" "$hqrtr_r" "chrony - $hqrtr_chrony" "ping - $hqrtr_ping" "dnat - $hqrtr_dnat"
 
         # 6. [Задание 8] BR-SRV -> BR-RTR
-        log "ПОДЛЮЧЕНИЕ BR-SRV -> BR-RTR"
+        log "ПОДКЛЮЧЕНИЕ BR-SRV -> BR-RTR"
         local brrtr_ping="no" brrtr_chrony="no" brrtr_dnat="no" brrtr_reasons=()
         ping -c 1 -W 1 "$IP_BR_RTR" >/dev/null 2>&1 && brrtr_ping="yes" || brrtr_reasons+=("нет ping до $IP_BR_RTR")
 
@@ -825,10 +837,10 @@ EOF
         fi
         local brrtr_r=""
         [ "${#brrtr_reasons[@]}" -gt 0 ] && brrtr_r="$(printf '%s; ' "${brrtr_reasons[@]}")" && brrtr_r="${brrtr_r%; }"
-        summary_block "ПОДЛЮЧЕНИЕ BR-SRV -> BR-RTR" "$brrtr_r" "chrony - $brrtr_chrony" "ping - $brrtr_ping" "dnat - $brrtr_dnat"
+        summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> BR-RTR" "$brrtr_r" "chrony - $brrtr_chrony" "ping - $brrtr_ping" "dnat - $brrtr_dnat"
 
         # 7. [Задания 1(DNS SRV), 2, 3, 7] BR-SRV -> HQ-SRV
-        log "ПОДЛЮЧЕНИЕ BR-SRV -> HQ-SRV"
+        log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV"
         local hqsrv_ping="no" hqsrv_raid="no" hqsrv_nfs="no" hqsrv_web="no" hqsrv_chrony="no" hqsrv_reasons=()
         local min_req_disks
         min_req_disks="$(raid_min_disks "$RAID_LEVEL")"
@@ -918,10 +930,18 @@ while read -r name dtype size_b mountp; do
     dev="/dev/\$name"
     [ -b "\$dev" ] || continue
     [ "\${size_b:-0}" -gt 0 ] || continue
+    has_sys_child=\$(lsblk -rnb -o MOUNTPOINT "\$dev" 2>/dev/null | grep -E '^(/|/boot)$' || true)
+    [ -n "\$has_sys_child" ] && continue
     human_sz=\$(lsblk -dn -o SIZE "\$dev" 2>/dev/null | tr -d '[:space:]')
-    gb_val=\$(( size_b / 1000000000 ))
-    [ "\$gb_val" -eq 0 ] && gb_val=\$(( size_b / 1024 / 1024 ))"MB" || gb_val="\${gb_val}GB"
-    CANDIDATES+=("\${dev}(\${human_sz:-?}/\${gb_val})")
+    fstype_info=\$(lsblk -dn -o FSTYPE "\$dev" 2>/dev/null | tr -d '[:space:]')
+    if [ "\$size_b" -ge 1000000000000 ]; then
+        sz_tag="\$(awk -v b="\$size_b" 'BEGIN {printf "%.1fTB", b/1000000000000}')"
+    elif [ "\$size_b" -ge 1000000000 ]; then
+        sz_tag="\$(awk -v b="\$size_b" 'BEGIN {printf "%.1fGB", b/1000000000}')"
+    else
+        sz_tag="\$(( size_b / 1024 / 1024 ))MB"
+    fi
+    CANDIDATES+=("\${dev}(\${human_sz:-?}/\${sz_tag}\${fstype_info:+:\${fstype_info}})")
 done < <(lsblk -rnb -o NAME,TYPE,SIZE,MOUNTPOINT 2>/dev/null || true)
 
 echo "CANDIDATES_LIST=\${CANDIDATES[*]:-none}"
@@ -1042,10 +1062,10 @@ EOF
 
         local hqsrv_r=""
         [ "${#hqsrv_reasons[@]}" -gt 0 ] && hqsrv_r="$(printf '%s; ' "${hqsrv_reasons[@]}")" && hqsrv_r="${hqsrv_r%; }"
-        summary_block "ПОДЛЮЧЕНИЕ BR-SRV -> HQ-SRV" "$hqsrv_r" "raid - $hqsrv_raid ($RAID_LEVEL/$RAID_FS)" "nfs - $hqsrv_nfs" "web - $hqsrv_web" "chrony - $hqsrv_chrony" "ping - $hqsrv_ping"
+        summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV" "$hqsrv_r" "raid - $hqsrv_raid ($RAID_LEVEL/$RAID_FS)" "nfs - $hqsrv_nfs" "web - $hqsrv_web" "chrony - $hqsrv_chrony" "ping - $hqsrv_ping"
 
         # 8. [Задания 1, 3, 9] BR-SRV -> HQ-CLI
-        log "ПОДЛЮЧЕНИЕ BR-SRV -> HQ-CLI"
+        log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-CLI"
         local cli_ping="no" cli_ad="no" cli_nfs="no" cli_browser="no" cli_chrony="no" cli_reasons=()
         ping -c 1 -W 1 "$IP_HQ_CLI" >/dev/null 2>&1 && cli_ping="yes" || cli_reasons+=("нет ping до $IP_HQ_CLI")
 
@@ -1144,10 +1164,10 @@ EOF
 
         local cli_r=""
         [ "${#cli_reasons[@]}" -gt 0 ] && cli_r="$(printf '%s; ' "${cli_reasons[@]}")" && cli_r="${cli_r%; }"
-        summary_block "ПОДЛЮЧЕНИЕ BR-SRV -> HQ-CLI" "$cli_r" "domain - $cli_ad" "nfs - $cli_nfs" "browser - $cli_browser" "chrony - $cli_chrony" "ping - $cli_ping"
+        summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-CLI" "$cli_r" "domain - $cli_ad" "nfs - $cli_nfs" "browser - $cli_browser" "chrony - $cli_chrony" "ping - $cli_ping"
 
         # 9. [Задание 5] Ansible на BR-SRV
-        log "ПОДЛЮЧЕНИЕ BR-SRV -> ANSIBLE (/etc/ansible)"
+        log "ПОДКЛЮЧЕНИЕ BR-SRV -> ANSIBLE (/etc/ansible)"
         apt-get $APT_OPTS install -y ansible >/dev/null 2>&1 || true
         mkdir -p /etc/ansible
         cat > /etc/ansible/ansible.cfg <<'EOF'
@@ -1181,7 +1201,7 @@ EOF
         else
             ans_reason="один или несколько узлов недоступны по SSH/sudo (см. вывод ansible выше)"
         fi
-        summary_block "ПОДЛЮЧЕНИЕ BR-SRV -> ANSIBLE" "$ans_reason" "inventory - yes" "ping - $ans_ok"
+        summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> ANSIBLE" "$ans_reason" "inventory - yes" "ping - $ans_ok"
 
         save_history_clean "br-srv"
         log "Готово (без принудительной перезагрузки)."
