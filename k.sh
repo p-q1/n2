@@ -12,7 +12,7 @@ mod2_run() {
     trap 'set +u' RETURN
 
     export DEBIAN_FRONTEND=noninteractive
-    local APT_OPTS="-o DPkg::Lock::Timeout=3 -o Acquire::Retries=0 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10"
+    local APT_OPTS="-o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10"
 
     if [ "$EUID" -ne 0 ]; then
         echo "Ошибка: требуются права root (выполните sudo -i)."
@@ -207,6 +207,18 @@ mod2_run() {
                 "nano /etc/ansible/hosts"
                 "ansible all -m ping"
             )
+        elif [ "$role_mode" = "hq-srv" ]; then
+            entries=(
+                "lsblk -o NAME,SIZE,TYPE,MOUNTPOINTS"
+                "apt-get update && apt-get install -y mdadm e2fsprogs nfs-server chrony openssh-server"
+                "mdadm --create ${RAID_DEV} --level=${RAID_LEVEL} --raid-devices=${RAID_DISK_COUNT} ${RAID_DISKS[*]:-/dev/sdb /dev/sdc /dev/sdd}"
+                "mkfs.${RAID_FS} ${RAID_DEV}"
+                "mkdir -p ${RAID_MOUNT} && echo \"${RAID_DEV} ${RAID_MOUNT} ${RAID_FS} defaults 0 0\" >> /etc/fstab"
+                "mount -a"
+                "mkdir -p ${NFS_EXPORT_DIR} && echo \"${NFS_EXPORT_DIR} ${HQ_CLI_NET}(rw,no_root_squash)\" >> /etc/exports"
+                "exportfs -arv"
+                "systemctl enable --now nfs-server chronyd sshd"
+            )
         else
             entries=(
                 "apt-get update && apt-get install -y openssh-server chrony sudo iptables nfs-server"
@@ -278,6 +290,8 @@ mod2_run() {
         ips="$(hostname -I 2>/dev/null || true)"
         if [[ "${hn,,}" == *br-srv* ]] || [[ " $ips " == *" $IP_BR_SRV "* ]]; then
             echo "br-srv"
+        elif [[ "${hn,,}" == *hq-srv* ]] || [[ " $ips " == *" $IP_HQ_SRV "* ]]; then
+            echo "hq-srv"
         else
             echo "node"
         fi
@@ -405,37 +419,160 @@ mod2_run() {
         systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
     }
 
+    # Локальная настройка RAID на HQ-SRV (отдельная ответственность и история команд)
+    configure_local_raid_hq_srv() {
+        clear
+        echo "=== HQ-SRV: ЛОКАЛЬНАЯ НАСТРОЙКА RAID ==="
+        echo "  - RAID 0: минимум 2 диска"
+        echo "  - RAID 1: минимум 2 диска"
+        echo "  - RAID 5: минимум 3 диска"
+        echo "  - RAID 6: минимум 4 диска"
+        echo "  - RAID 10: минимум 4 диска (чётное число)"
+        echo ""
+        lsblk -o NAME,SIZE,TYPE,MOUNTPOINTS 2>/dev/null || lsblk
+        echo ""
+
+        RAID_LEVEL=$(ask "Уровень RAID (0/1/5/6/10)" "$RAID_LEVEL")
+        info_line "$(raid_reqs_note "$RAID_LEVEL")"
+
+        RAID_DISK_COUNT=$(ask "Количество дисков для RAID" "$RAID_DISK_COUNT")
+        case "$RAID_DISK_COUNT" in
+            ''|*[!0-9]*)
+                warn "Некорректное число дисков '$RAID_DISK_COUNT', используется 3"
+                RAID_DISK_COUNT="3"
+                ;;
+        esac
+
+        RAID_DISKS=()
+        local d_idx=1 d_input d_norm
+        while [ "$d_idx" -le "$RAID_DISK_COUNT" ]; do
+            d_input=$(ask "Диск #$d_idx (например sdb или /dev/sdb)" "")
+            d_norm="$(normalize_disk_dev "$d_input")"
+            if [ -n "${d_norm:-}" ]; then
+                RAID_DISKS+=("$d_norm")
+            fi
+            d_idx=$((d_idx + 1))
+        done
+
+        RAID_FS=$(ask "Файловая система RAID (ext4/xfs/btrfs)" "$RAID_FS")
+        case "${RAID_FS,,}" in
+            ext4|xfs|btrfs) RAID_FS="${RAID_FS,,}" ;;
+            *) warn "Неизвестная ФС '$RAID_FS', используется ext4"; RAID_FS="ext4" ;;
+        esac
+
+        RAID_DEV=$(ask "Устройство массива md" "$RAID_DEV")
+        RAID_MOUNT=$(ask "Каталог монтирования" "$RAID_MOUNT")
+
+        local min_req_disks
+        min_req_disks="$(raid_min_disks "$RAID_LEVEL")"
+
+        if [ "${#RAID_DISKS[@]}" -lt "$min_req_disks" ]; then
+            warn "Указано дисков ${#RAID_DISKS[@]}, для RAID $RAID_LEVEL нужно минимум $min_req_disks"
+            summary_block "ЛОКАЛЬНЫЙ RAID НА HQ-SRV" "недостаточно дисков для RAID $RAID_LEVEL" "raid - no ($RAID_LEVEL/$RAID_FS)"
+            return 1
+        fi
+
+        if [ "$RAID_LEVEL" = "10" ] && [ $(( ${#RAID_DISKS[@]} % 2 )) -ne 0 ]; then
+            warn "Для RAID 10 нужно чётное число дисков (указано ${#RAID_DISKS[@]})"
+            summary_block "ЛОКАЛЬНЫЙ RAID НА HQ-SRV" "нечётное число дисков для RAID 10" "raid - no ($RAID_LEVEL/$RAID_FS)"
+            return 1
+        fi
+
+        raid_log "Установка пакетов mdadm и утилит ФС ($RAID_FS)..."
+        apt-get $APT_OPTS update -y >/dev/null 2>&1 || true
+        apt-get $APT_OPTS install -y mdadm e2fsprogs >/dev/null 2>&1 || true
+        case "$RAID_FS" in
+            xfs)   apt-get $APT_OPTS install -y xfsprogs >/dev/null 2>&1 || true ;;
+            btrfs) apt-get $APT_OPTS install -y btrfsprogs >/dev/null 2>&1 || true ;;
+        esac
+        modprobe raid0 raid1 raid456 raid10 2>/dev/null || true
+
+        for d in "${RAID_DISKS[@]}"; do
+            if [ ! -b "$d" ]; then
+                warn "Устройство $d не найдено в /dev"
+                summary_block "ЛОКАЛЬНЫЙ RAID НА HQ-SRV" "устройство $d не найдено" "raid - no ($RAID_LEVEL/$RAID_FS)"
+                return 1
+            fi
+        done
+
+        raid_log "Очистка старых меток и создание $RAID_DEV (${RAID_DISKS[*]})..."
+        umount -f "$RAID_MOUNT" 2>/dev/null || true
+        for d in "${RAID_DISKS[@]}"; do
+            for part in "${d}"?* ; do
+                [ -b "$part" ] && [ "$part" != "$d" ] && umount -f "$part" 2>/dev/null || true
+            done
+        done
+
+        mdadm --stop "$RAID_DEV" 2>/dev/null || true
+        mdadm --zero-superblock --force "${RAID_DISKS[@]}" 2>/dev/null || true
+        wipefs --all --force "${RAID_DISKS[@]}" 2>/dev/null || true
+
+        local create_err create_rc
+        create_err="$(mdadm --create "$RAID_DEV" --level="$RAID_LEVEL" --raid-devices="${#RAID_DISKS[@]}" "${RAID_DISKS[@]}" --run --yes 2>&1)"
+        create_rc=$?
+        if [ "$create_rc" -ne 0 ] || [ ! -b "$RAID_DEV" ]; then
+            warn "Ошибка mdadm --create (код $create_rc): $(printf '%s\n' "$create_err" | tail -n 1)"
+            summary_block "ЛОКАЛЬНЫЙ RAID НА HQ-SRV" "mdadm --create завершился с ошибкой" "raid - no ($RAID_LEVEL/$RAID_FS)"
+            return 1
+        fi
+
+        mkdir -p /etc/mdadm
+        echo "DEVICE partitions" > /etc/mdadm/mdadm.conf
+        mdadm --detail --scan 2>/dev/null | grep '^ARRAY' >> /etc/mdadm/mdadm.conf || true
+
+        raid_log "Форматирование $RAID_DEV в $RAID_FS..."
+        local mkfs_err mkfs_rc
+        case "$RAID_FS" in
+            xfs)   mkfs_err="$(mkfs.xfs -f "$RAID_DEV" 2>&1)" ; mkfs_rc=$? ;;
+            btrfs) mkfs_err="$(mkfs.btrfs -f "$RAID_DEV" 2>&1)" ; mkfs_rc=$? ;;
+            *)     mkfs_err="$(mkfs.ext4 -F "$RAID_DEV" 2>&1)" ; mkfs_rc=$? ;;
+        esac
+        if [ "$mkfs_rc" -ne 0 ]; then
+            warn "Ошибка mkfs.$RAID_FS (код $mkfs_rc): $(printf '%s\n' "$mkfs_err" | tail -n 1)"
+            summary_block "ЛОКАЛЬНЫЙ RAID НА HQ-SRV" "ошибка форматирования в $RAID_FS" "raid - no ($RAID_LEVEL/$RAID_FS)"
+            return 1
+        fi
+
+        mkdir -p "$RAID_MOUNT"
+        sed -i "\|^$RAID_DEV[[:space:]]|d" /etc/fstab 2>/dev/null || true
+        echo "$RAID_DEV $RAID_MOUNT $RAID_FS defaults 0 0" >> /etc/fstab
+
+        mount -a >/dev/null 2>&1 || true
+        if mountpoint -q "$RAID_MOUNT"; then
+            summary_block "ЛОКАЛЬНЫЙ RAID НА HQ-SRV" "" "raid - yes ($RAID_LEVEL/$RAID_FS)" "mount - yes ($RAID_MOUNT)"
+            return 0
+        else
+            summary_block "ЛОКАЛЬНЫЙ RAID НА HQ-SRV" "не удалось смонтировать $RAID_MOUNT" "raid - no ($RAID_LEVEL/$RAID_FS)" "mount - no ($RAID_MOUNT)"
+            return 1
+        fi
+    }
+
     ssh_key_only() {
         local port="$1" target="$2"
         shift 2
         ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            -o ConnectTimeout=2 -p "$port" "$target" "$@"
+            -o ConnectTimeout=5 -p "$port" "$target" "$@"
     }
 
     scp_key_only() {
         local port="$1"
         shift
         scp -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            -o ConnectTimeout=2 -P "$port" "$@"
+            -o ConnectTimeout=5 -P "$port" "$@"
     }
 
-    sync_remote_lsblk() {
-        local out=""
-        echo ""
-        echo "=== СИНХРОНИЗАЦИЯ lsblk С HQ-SRV ($USER_HQ_SRV@$IP_HQ_SRV:$SSH_PORT_HQ_SRV) ==="
-        out="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo -n lsblk -o NAME,SIZE,RO,TYPE,MOUNTPOINTS 2>/dev/null || lsblk" 2>/dev/null || true)"
-        if [ -z "${out:-}" ]; then
-            out="$(sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o NumberOfPasswordPrompts=1 -o ConnectTimeout=2 -o PreferredAuthentications=password \
-                -o PubkeyAuthentication=no -p "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
-                "echo '${SSH_PASS}' | sudo -S lsblk -o NAME,SIZE,RO,TYPE,MOUNTPOINTS 2>/dev/null || lsblk" 2>/dev/null || true)"
-        fi
-        if [ -n "${out:-}" ]; then
-            printf '%s\n' "$out"
-        else
-            warn "Не удалось получить lsblk с HQ-SRV — проверьте сеть, порт и доступ SSH/sudo."
-        fi
-        echo "=============================================================================="
+    wait_tcp_port() {
+        local host="$1" port="$2" max_wait="${3:-15}"
+        local waited=0
+        while [ "$waited" -lt "$max_wait" ]; do
+            if bash -c "exec 3<>/dev/tcp/${host}/${port}" 2>/dev/null; then
+                exec 3<&- 3>&- 2>/dev/null || true
+                return 0
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+        return 1
     }
 
     configure_samba_dc() {
@@ -568,234 +705,80 @@ mod2_run() {
             grep -qxF \"${ans_pub}\" \"/home/${u}/.ssh/authorized_keys\" 2>/dev/null || echo \"${ans_pub}\" >> \"/home/${u}/.ssh/authorized_keys\"; \
             chown -R \"${u}:${u}\" \"/home/${u}\"'"
 
+        wait_tcp_port "$h" "$p" 10 || true
+
         local attempt=1
-        while [ "$attempt" -le 2 ]; do
+        while [ "$attempt" -le 4 ]; do
+            if ssh_key_only "$p" "$u@$h" "sudo -n true" >/dev/null 2>&1; then
+                return 0
+            fi
+
             sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o NumberOfPasswordPrompts=1 -o ConnectTimeout=2 -o PreferredAuthentications=password \
+                -o NumberOfPasswordPrompts=1 -o ConnectTimeout=5 -o PreferredAuthentications=password \
                 -o PubkeyAuthentication=no -p "$p" "${u}@${h}" "$repair_cmd" >/dev/null 2>&1 || true
 
             if ssh_key_only "$p" "$u@$h" "sudo -n true" >/dev/null 2>&1; then
                 return 0
             fi
-            sleep 1
+            sleep 2
             attempt=$((attempt + 1))
         done
         return 1
     }
 
-    collect_raid_config() {
-        printf '\n\033[1;33mНастройка RAID на HQ-SRV:\033[0m\n'
-        echo "  - RAID 0: минимум 2 диска"
-        echo "  - RAID 1: минимум 2 диска"
-        echo "  - RAID 5: минимум 3 диска"
-        echo "  - RAID 6: минимум 4 диска"
-        echo "  - RAID 10: минимум 4 диска (чётное число)"
-
-        RAID_LEVEL=$(ask "Уровень RAID для HQ-SRV (0/1/5/6/10)" "$RAID_LEVEL")
-        info_line "$(raid_reqs_note "$RAID_LEVEL")"
-
-        sync_remote_lsblk
-
-        RAID_DISK_COUNT=$(ask "Текущее количество используемых дисков" "$RAID_DISK_COUNT")
-        case "$RAID_DISK_COUNT" in
-            ''|*[!0-9]*)
-                warn "Некорректное число дисков '$RAID_DISK_COUNT', используется 3"
-                RAID_DISK_COUNT="3"
-                ;;
-        esac
-
-        RAID_DISKS=()
-        local d_idx=1 d_input d_norm
-        while [ "$d_idx" -le "$RAID_DISK_COUNT" ]; do
-            d_input=$(ask "Название диска #$d_idx (например sdb или /dev/sdb)" "")
-            d_norm="$(normalize_disk_dev "$d_input")"
-            if [ -n "${d_norm:-}" ]; then
-                RAID_DISKS+=("$d_norm")
-            fi
-            d_idx=$((d_idx + 1))
-        done
-
-        RAID_FS=$(ask "Файловая система RAID (ext4/xfs/btrfs)" "$RAID_FS")
-        case "${RAID_FS,,}" in
-            ext4|xfs|btrfs) RAID_FS="${RAID_FS,,}" ;;
-            *) warn "Неизвестная ФС '$RAID_FS', используется ext4"; RAID_FS="ext4" ;;
-        esac
-    }
-
-    # Короткая и понятная диагностика дисков/модулей/dmesg + ожидание устройств в /dev
-    apply_remote_raid() {
+    # Проверка уже собранного и смонтированного RAID на HQ-SRV со стороны BR-SRV
+    check_remote_raid_state() {
         local out_var="$1"
-        local min_req_disks disks_joined raid_raw line status_val
-        min_req_disks="$(raid_min_disks "$RAID_LEVEL")"
-        disks_joined="${RAID_DISKS[*]:-}"
+        local info_var="$2"
+        local state_out
 
-        raid_log "Старт настройки RAID на $USER_HQ_SRV@$IP_HQ_SRV:$SSH_PORT_HQ_SRV (уровень=$RAID_LEVEL, ФС=$RAID_FS, dev=$RAID_DEV, mount=$RAID_MOUNT, диски=[${disks_joined:-none}], кол-во=${#RAID_DISKS[@]})"
+        state_out="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
+            "sudo bash -s -- '$RAID_DEV' '$RAID_MOUNT'" <<'REMOTE_EOF' 2>/dev/null || true
+RAID_DEV="$1"
+RAID_MOUNT="$2"
+MNT_OK="no"
+DEV_OK="no"
+LVL=""
+FST=""
 
-        if ! ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo -n true" >/dev/null 2>&1; then
-            raid_log "ОШИБКА: нет доступа по SSH-ключу или sudo -n на $USER_HQ_SRV@$IP_HQ_SRV:$SSH_PORT_HQ_SRV"
-            printf -v "$out_var" "no"
-            return 1
-        fi
-
-        raid_raw="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
-            "sudo bash -s -- '$RAID_LEVEL' '$RAID_FS' '$min_req_disks' '$RAID_DEV' '$RAID_MOUNT' '$APT_OPTS' '$disks_joined'" <<'REMOTE_EOF' 2>&1 || true
-RAID_LEVEL="$1"
-RAID_FS="$2"
-min_req_disks="$3"
-RAID_DEV="$4"
-RAID_MOUNT="$5"
-APT_OPTS="$6"
-DISKS_STR="$7"
-
-echo "RAID_LOG=установка пакетов mdadm и утилит ФС ($RAID_FS)..."
-apt-get $APT_OPTS update -y >/dev/null 2>&1 || true
-apt-get $APT_OPTS install -y mdadm e2fsprogs >/dev/null 2>&1 || true
-case "$RAID_FS" in
-    xfs)   apt-get $APT_OPTS install -y xfsprogs >/dev/null 2>&1 || true ;;
-    btrfs) apt-get $APT_OPTS install -y btrfsprogs >/dev/null 2>&1 || true ;;
-esac
-modprobe raid0 raid1 raid456 raid10 2>/dev/null || true
-
-read -r -a DISKS <<< "$DISKS_STR"
-if [ "${#DISKS[@]}" -lt "$min_req_disks" ]; then
-    echo "RAID_ERR=указано дисков ${#DISKS[@]}, для RAID $RAID_LEVEL нужно минимум $min_req_disks"
-    echo "RAID_STATUS=no"
-    exit 0
-fi
-
-if [ "$RAID_LEVEL" = "10" ] && [ $(( ${#DISKS[@]} % 2 )) -ne 0 ]; then
-    echo "RAID_ERR=для RAID 10 нужно чётное число дисков (указано ${#DISKS[@]})"
-    echo "RAID_STATUS=no"
-    exit 0
-fi
-
-echo "RAID_LOG=ожидание появления устройств в /dev: ${DISKS[*]}"
-for d in "${DISKS[@]}"; do
-    waited=0
-    while [ ! -b "$d" ] && [ "$waited" -lt 20 ]; do
-        if [ "$waited" -eq 3 ] || [ "$waited" -eq 10 ]; then
-            echo "RAID_LOG=устройство $d не появилось (${waited}s) — пересканируем SCSI и udev..."
-            for h in /sys/class/scsi_host/host*/scan; do
-                [ -w "$h" ] && echo "- - -" > "$h" 2>/dev/null || true
-            done
-            udevadm trigger --subsystem-match=block --action=add 2>/dev/null || true
-            udevadm settle --timeout=3 2>/dev/null || true
-        fi
-        sleep 1
-        waited=$((waited + 1))
-    done
-
-    if [ ! -b "$d" ]; then
-        echo "RAID_ERR=устройство $d не появилось в /dev за ${waited}s"
-        echo "RAID_DETAIL=lsblk: $(lsblk -dn -o NAME,PATH,SIZE,TYPE 2>/dev/null | tr '\n' '; ')"
-        echo "RAID_DETAIL=by-id/by-path: $(ls /dev/disk/by-id/ /dev/disk/by-path/ 2>/dev/null | tr '\n' ' ' || true)"
-        echo "RAID_DETAIL=модули: $(lsmod | awk '/^(virtio_scsi|virtio_blk|sd_mod|scsi_mod|md_mod|raid)/{print $1}' | tr '\n' ' ')"
-        while IFS= read -r dline; do
-            [ -n "$dline" ] && echo "RAID_DETAIL=dmesg: $dline"
-        done <<EOF
-$(dmesg -T 2>/dev/null | grep -iE "sd|scsi|virtio|block|reset|offline|error" | tail -n 8 || true)
-EOF
-        echo "RAID_STATUS=no"
-        exit 0
-    fi
-    if [ "$waited" -gt 0 ]; then
-        echo "RAID_LOG=устройство $d появилось через ${waited}s"
-    fi
-done
-
-echo "RAID_LOG=подготовка дисков (${DISKS[*]}): размонтирование и очистка старых меток/суперблоков"
-umount -f "$RAID_MOUNT" 2>/dev/null || true
-for d in "${DISKS[@]}"; do
-    for part in "${d}"?* ; do
-        [ -b "$part" ] && [ "$part" != "$d" ] && umount -f "$part" 2>/dev/null || true
-    done
-done
-
-mdadm --stop "$RAID_DEV" 2>/dev/null || true
-mdadm --zero-superblock --force "${DISKS[@]}" 2>/dev/null || true
-wipefs --all --force "${DISKS[@]}" 2>/dev/null || true
-
-echo "RAID_LOG=выполняется mdadm --create $RAID_DEV --level=$RAID_LEVEL --raid-devices=${#DISKS[@]} ${DISKS[*]}"
-CREATE_ERR="$(mdadm --create "$RAID_DEV" --level="$RAID_LEVEL" --raid-devices="${#DISKS[@]}" "${DISKS[@]}" --run --yes 2>&1)"
-CREATE_RC=$?
-if [ "$CREATE_RC" -ne 0 ] || [ ! -b "$RAID_DEV" ]; then
-    echo "RAID_ERR=mdadm --create завершился с кодом $CREATE_RC"
-    printf '%s\n' "$CREATE_ERR" | tail -n 5 | sed 's/^/RAID_DETAIL=/'
-    echo "RAID_STATUS=no"
-    exit 0
-fi
-echo "RAID_LOG=массив $RAID_DEV создан успешно"
-
-mkdir -p /etc/mdadm
-echo "DEVICE partitions" > /etc/mdadm/mdadm.conf
-mdadm --detail --scan 2>/dev/null | grep '^ARRAY' >> /etc/mdadm/mdadm.conf || true
-
-echo "RAID_LOG=форматирование $RAID_DEV в $RAID_FS..."
-MKFS_ERR=""
-case "$RAID_FS" in
-    xfs)   MKFS_ERR="$(mkfs.xfs -f "$RAID_DEV" 2>&1)" ; MKFS_RC=$? ;;
-    btrfs) MKFS_ERR="$(mkfs.btrfs -f "$RAID_DEV" 2>&1)" ; MKFS_RC=$? ;;
-    *)     MKFS_ERR="$(mkfs.ext4 -F "$RAID_DEV" 2>&1)" ; MKFS_RC=$? ;;
-esac
-if [ "$MKFS_RC" -ne 0 ]; then
-    echo "RAID_ERR=mkfs.$RAID_FS завершился с кодом $MKFS_RC"
-    printf '%s\n' "$MKFS_ERR" | tail -n 5 | sed 's/^/RAID_DETAIL=/'
-    echo "RAID_STATUS=no"
-    exit 0
-fi
-echo "RAID_LOG=файловая система $RAID_FS создана на $RAID_DEV"
-
-mkdir -p "$RAID_MOUNT"
-sed -i "\|^$RAID_DEV[[:space:]]|d" /etc/fstab 2>/dev/null || true
-echo "$RAID_DEV $RAID_MOUNT $RAID_FS defaults 0 0" >> /etc/fstab
-
-echo "RAID_LOG=монтирование $RAID_MOUNT через mount -a..."
-MNT_ERR="$(mount -a 2>&1)"
 if mountpoint -q "$RAID_MOUNT"; then
-    echo "RAID_LOG=$RAID_MOUNT успешно смонтирован ($(df -h "$RAID_MOUNT" 2>/dev/null | tail -n 1))"
-    echo "RAID_STATUS=yes"
-else
-    echo "RAID_ERR=не удалось смонтировать $RAID_MOUNT"
-    printf '%s\n' "$MNT_ERR" | tail -n 5 | sed 's/^/RAID_DETAIL=/'
-    echo "RAID_STATUS=no"
+    MNT_OK="yes"
+    FST="$(findmnt -n -o FSTYPE "$RAID_MOUNT" 2>/dev/null | head -n 1 || true)"
+    SRC_DEV="$(findmnt -n -o SOURCE "$RAID_MOUNT" 2>/dev/null | head -n 1 || true)"
+    [ -n "${SRC_DEV:-}" ] && RAID_DEV="$SRC_DEV"
 fi
+
+if [ -b "$RAID_DEV" ]; then
+    DEV_OK="yes"
+    LVL="$(mdadm --detail "$RAID_DEV" 2>/dev/null | awk -F: '/Raid Level/{gsub(/^[[:space:]]+/,"",$2); print $2}' | head -n 1 || true)"
+    [ -z "${FST:-}" ] && FST="$(blkid -o value -s TYPE "$RAID_DEV" 2>/dev/null | head -n 1 || true)"
+fi
+
+echo "MNT_OK=${MNT_OK}"
+echo "DEV_OK=${DEV_OK}"
+echo "LVL=${LVL:-?}"
+echo "FST=${FST:-?}"
 REMOTE_EOF
 )"
 
-        status_val=""
+        local mnt_ok="no" dev_ok="no" lvl="?" fst="?"
+        local line
         while IFS= read -r line; do
             case "$line" in
-                RAID_LOG=*)
-                    raid_log "${line#RAID_LOG=}"
-                    ;;
-                RAID_ERR=*)
-                    warn "${line#RAID_ERR=}"
-                    ;;
-                RAID_DETAIL=*)
-                    info_line "${line#RAID_DETAIL=}"
-                    ;;
-                RAID_STATUS=*)
-                    status_val="${line#RAID_STATUS=}"
-                    ;;
-                "")
-                    ;;
-                *)
-                    info_line "$line"
-                    ;;
+                MNT_OK=*) mnt_ok="${line#MNT_OK=}" ;;
+                DEV_OK=*) dev_ok="${line#DEV_OK=}" ;;
+                LVL=*)    lvl="${line#LVL=}" ;;
+                FST=*)    fst="${line#FST=}" ;;
             esac
         done <<EOF
-$raid_raw
+$state_out
 EOF
 
-        if [ "$status_val" = "yes" ]; then
-            raid_log "RAID настройка завершена успешно"
+        printf -v "$info_var" "%s/%s" "$lvl" "$fst"
+        if [ "$mnt_ok" = "yes" ] && [ "$dev_ok" = "yes" ]; then
             printf -v "$out_var" "yes"
             return 0
         else
-            if [ -z "${status_val:-}" ]; then
-                warn "Команда настройки RAID не вернула RAID_STATUS (проверьте вывод выше и доступ по SSH/sudo)"
-            fi
-            raid_log "RAID настройка завершена с ошибкой"
             printf -v "$out_var" "no"
             return 1
         fi
@@ -835,8 +818,6 @@ EOF
         AD_ADMIN_PASS=$(ask_secret "Пароль Administrator домена" "$AD_ADMIN_PASS")
         ISO_PATH=$(ask "Путь к ISO / sr0" "$ISO_PATH")
         UPSTREAM_NTP=$(ask "Вышестоящий NTP для ISP" "$UPSTREAM_NTP")
-
-        collect_raid_config
 
         apt-get $APT_OPTS update -y >/dev/null 2>&1 || true
 
@@ -952,7 +933,7 @@ EOF
         # 2. BR-SRV -> ISP
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> ISP"
         local isp_ping="no" isp_chrony="no" isp_ipt="no" isp_reasons=()
-        ping -c 1 -W 1 "$IP_ISP_EXT" >/dev/null 2>&1 && isp_ping="yes" || isp_reasons+=("нет ping до $IP_ISP_EXT")
+        ping -c 1 -W 2 "$IP_ISP_EXT" >/dev/null 2>&1 && isp_ping="yes" || isp_reasons+=("нет ping до $IP_ISP_EXT")
 
         if ssh_key_only "$SSH_PORT_ISP" "$USER_ISP@$IP_ISP_EXT" "sudo bash -s" <<EOF >/dev/null 2>&1
 set -e
@@ -987,7 +968,7 @@ EOF
         # 3. BR-SRV -> HQ-RTR
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-RTR"
         local hqrtr_ping="no" hqrtr_chrony="no" hqrtr_dnat="no" hqrtr_reasons=()
-        ping -c 1 -W 1 "$IP_HQ_RTR" >/dev/null 2>&1 && hqrtr_ping="yes" || hqrtr_reasons+=("нет ping до $IP_HQ_RTR")
+        ping -c 1 -W 2 "$IP_HQ_RTR" >/dev/null 2>&1 && hqrtr_ping="yes" || hqrtr_reasons+=("нет ping до $IP_HQ_RTR")
 
         if ssh_key_only "$SSH_PORT_HQ_RTR" "$USER_HQ_RTR@$IP_HQ_RTR" "sudo bash -s" <<EOF >/dev/null 2>&1
 set -e
@@ -1035,7 +1016,7 @@ EOF
         # 4. BR-SRV -> BR-RTR
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> BR-RTR"
         local brrtr_ping="no" brrtr_chrony="no" brrtr_dnat="no" brrtr_reasons=()
-        ping -c 1 -W 1 "$IP_BR_RTR" >/dev/null 2>&1 && brrtr_ping="yes" || brrtr_reasons+=("нет ping до $IP_BR_RTR")
+        ping -c 1 -W 2 "$IP_BR_RTR" >/dev/null 2>&1 && brrtr_ping="yes" || brrtr_reasons+=("нет ping до $IP_BR_RTR")
 
         if ssh_key_only "$SSH_PORT_BR_RTR" "$USER_BR_RTR@$IP_BR_RTR" "sudo bash -s" <<EOF >/dev/null 2>&1
 set -e
@@ -1080,20 +1061,13 @@ EOF
         [ "${#brrtr_reasons[@]}" -gt 0 ] && brrtr_r="$(printf '%s; ' "${brrtr_reasons[@]}")" && brrtr_r="${brrtr_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> BR-RTR" "$brrtr_r" "chrony - $brrtr_chrony" "ping - $brrtr_ping" "dnat - $brrtr_dnat"
 
-        # 5. BR-SRV -> HQ-SRV (chrony + DNS SRV -> RAID -> NFS + WEB)
+        # 5. BR-SRV -> HQ-SRV (chrony + DNS SRV + проверка RAID + NFS + WEB)
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV"
-        local hqsrv_ping="no" hqsrv_raid="no" hqsrv_nfs="no" hqsrv_web="no" hqsrv_chrony="no" hqsrv_reasons=()
-        ping -c 1 -W 1 "$IP_HQ_SRV" >/dev/null 2>&1 && hqsrv_ping="yes" || hqsrv_reasons+=("нет ping до $IP_HQ_SRV")
+        local hqsrv_ping="no" hqsrv_raid="no" hqsrv_raid_info="?/?" hqsrv_nfs="no" hqsrv_web="no" hqsrv_chrony="no" hqsrv_reasons=()
+        ping -c 1 -W 2 "$IP_HQ_SRV" >/dev/null 2>&1 && hqsrv_ping="yes" || hqsrv_reasons+=("нет ping до $IP_HQ_SRV")
 
         if ! ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo -n true" >/dev/null 2>&1; then
-            local fix_ans=""
-            read -r -p "SSH/sudo на $USER_HQ_SRV@$IP_HQ_SRV:$SSH_PORT_HQ_SRV не прошёл. Обновить параметры и перезаписать ключ? [Y/n]: " fix_ans
-            if [[ ! "${fix_ans,,}" =~ ^(n|no|н|нет)$ ]]; then
-                USER_HQ_SRV=$(ask "Пользователь SSH на HQ-SRV" "$USER_HQ_SRV")
-                SSH_PORT_HQ_SRV=$(ask "Порт SSH на HQ-SRV" "$SSH_PORT_HQ_SRV")
-                SSH_PASS=$(ask_secret "Пароль для $USER_HQ_SRV" "$SSH_PASS")
-                ensure_remote_user_and_key "$USER_HQ_SRV" "$IP_HQ_SRV" "$SSH_PORT_HQ_SRV" "$pub_key" "$ans_pub" || true
-            fi
+            ensure_remote_user_and_key "$USER_HQ_SRV" "$IP_HQ_SRV" "$SSH_PORT_HQ_SRV" "$pub_key" "$ans_pub" || true
         fi
 
         if ! ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo -n true" >/dev/null 2>&1; then
@@ -1133,8 +1107,10 @@ EOF
                 hqsrv_reasons+=("chrony на HQ-SRV сбой")
             fi
 
-            apply_remote_raid hqsrv_raid || true
-            [ "$hqsrv_raid" != "yes" ] && hqsrv_reasons+=("raid не собран или не смонтирован в $RAID_MOUNT")
+            check_remote_raid_state hqsrv_raid hqsrv_raid_info || true
+            if [ "$hqsrv_raid" != "yes" ]; then
+                hqsrv_reasons+=("raid не собран или не смонтирован в $RAID_MOUNT (запустите скрипт на HQ-SRV для настройки RAID)")
+            fi
 
             ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo bash -s" <<EOF >/dev/null 2>&1 || true
 apt-get $APT_OPTS install -y nfs-server rpcbind >/dev/null 2>&1 || true
@@ -1189,12 +1165,12 @@ EOF
 
         local hqsrv_r=""
         [ "${#hqsrv_reasons[@]}" -gt 0 ] && hqsrv_r="$(printf '%s; ' "${hqsrv_reasons[@]}")" && hqsrv_r="${hqsrv_r%; }"
-        summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV" "$hqsrv_r" "raid - $hqsrv_raid ($RAID_LEVEL/$RAID_FS)" "nfs - $hqsrv_nfs" "web - $hqsrv_web" "chrony - $hqsrv_chrony" "ping - $hqsrv_ping"
+        summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV" "$hqsrv_r" "raid - $hqsrv_raid ($hqsrv_raid_info)" "nfs - $hqsrv_nfs" "web - $hqsrv_web" "chrony - $hqsrv_chrony" "ping - $hqsrv_ping"
 
         # 6. BR-SRV -> HQ-CLI
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-CLI"
         local cli_ping="no" cli_ad="no" cli_nfs="no" cli_browser="no" cli_chrony="no" cli_reasons=()
-        ping -c 1 -W 1 "$IP_HQ_CLI" >/dev/null 2>&1 && cli_ping="yes" || cli_reasons+=("нет ping до $IP_HQ_CLI")
+        ping -c 1 -W 2 "$IP_HQ_CLI" >/dev/null 2>&1 && cli_ping="yes" || cli_reasons+=("нет ping до $IP_HQ_CLI")
 
         if [ -f /var/lib/samba/private/krb5.conf ]; then
             scp_key_only "$SSH_PORT_HQ_CLI" /var/lib/samba/private/krb5.conf "$USER_HQ_CLI@$IP_HQ_CLI:/tmp/krb5.conf" >/dev/null 2>&1 || true
@@ -1304,7 +1280,7 @@ host_key_checking = False
 interpreter_python = /usr/bin/python3
 deprecation_warnings = False
 command_warnings = False
-timeout = 4
+timeout = 5
 EOF
         cat > /etc/ansible/hosts <<EOF
 [servers]
@@ -1341,6 +1317,11 @@ EOF
     if [ "$ROLE" = "br-srv" ]; then
         prepare_base_node
         run_br_srv_orchestration
+    elif [ "$ROLE" = "hq-srv" ]; then
+        prepare_base_node
+        configure_local_raid_hq_srv || true
+        save_history_clean "hq-srv"
+        log "Настройка HQ-SRV и истории команд завершена."
     else
         prepare_base_node
         save_history_clean "node"
