@@ -587,14 +587,11 @@ mod2_run() {
         echo "  - RAID 6: минимум 4 диска"
         echo "  - RAID 10: минимум 4 диска (чётное число)"
 
-        # 1. Уровень RAID
         RAID_LEVEL=$(ask "Уровень RAID для HQ-SRV (0/1/5/6/10)" "$RAID_LEVEL")
         info_line "$(raid_reqs_note "$RAID_LEVEL")"
 
-        # Синхронизируем lsblk с HQ-SRV перед выбором количества и дисков
         sync_remote_lsblk
 
-        # 2. Текущее количество дисков
         RAID_DISK_COUNT=$(ask "Текущее количество используемых дисков" "$RAID_DISK_COUNT")
         case "$RAID_DISK_COUNT" in
             ''|*[!0-9]*)
@@ -603,7 +600,6 @@ mod2_run() {
                 ;;
         esac
 
-        # 3. Название каждого диска по отдельности (sd№)
         RAID_DISKS=()
         local d_idx=1 d_input d_norm
         while [ "$d_idx" -le "$RAID_DISK_COUNT" ]; do
@@ -615,7 +611,6 @@ mod2_run() {
             d_idx=$((d_idx + 1))
         done
 
-        # 4. Выбор файловой системы
         RAID_FS=$(ask "Файловая система RAID (ext4/xfs/btrfs)" "$RAID_FS")
         case "${RAID_FS,,}" in
             ext4|xfs|btrfs) RAID_FS="${RAID_FS,,}" ;;
@@ -623,12 +618,16 @@ mod2_run() {
         esac
     }
 
+    # Возвращает "yes" или "no" в переменную результата, а ошибки пишет напрямую в терминал
     apply_remote_raid() {
-        local min_req_disks disks_joined raid_out raid_err
+        local out_var="$1"
+        local min_req_disks disks_joined raid_raw status_val err_val
         min_req_disks="$(raid_min_disks "$RAID_LEVEL")"
         disks_joined="${RAID_DISKS[*]:-}"
 
-        raid_out="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
+        info_line "RAID настройка (уровень $RAID_LEVEL, ФС: $RAID_FS): диски=[${disks_joined:-none}] (кол-во: ${#RAID_DISKS[@]})"
+
+        raid_raw="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
             "sudo bash -s -- '$RAID_LEVEL' '$RAID_FS' '$min_req_disks' '$RAID_DEV' '$RAID_MOUNT' '$APT_OPTS' '$disks_joined'" <<'REMOTE_EOF' 2>&1 || true
 RAID_LEVEL="$1"
 RAID_FS="$2"
@@ -649,20 +648,20 @@ modprobe raid0 raid1 raid456 raid10 2>/dev/null || true
 read -r -a DISKS <<< "$DISKS_STR"
 if [ "${#DISKS[@]}" -lt "$min_req_disks" ]; then
     echo "RAID_ERR=указано дисков ${#DISKS[@]}, для RAID $RAID_LEVEL нужно минимум $min_req_disks"
-    echo "RAID_OK=no"
+    echo "RAID_STATUS=no"
     exit 0
 fi
 
 if [ "$RAID_LEVEL" = "10" ] && [ $(( ${#DISKS[@]} % 2 )) -ne 0 ]; then
     echo "RAID_ERR=для RAID 10 нужно чётное число дисков (указано ${#DISKS[@]})"
-    echo "RAID_OK=no"
+    echo "RAID_STATUS=no"
     exit 0
 fi
 
 for d in "${DISKS[@]}"; do
     if [ ! -b "$d" ]; then
         echo "RAID_ERR=устройство $d не найдено"
-        echo "RAID_OK=no"
+        echo "RAID_STATUS=no"
         exit 0
     fi
 done
@@ -679,9 +678,10 @@ mdadm --zero-superblock --force "${DISKS[@]}" 2>/dev/null || true
 wipefs --all --force "${DISKS[@]}" 2>/dev/null || true
 
 CREATE_ERR="$(mdadm --create "$RAID_DEV" --level="$RAID_LEVEL" --raid-devices="${#DISKS[@]}" "${DISKS[@]}" --run --yes 2>&1)"
-if [ $? -ne 0 ] || [ ! -b "$RAID_DEV" ]; then
-    echo "RAID_ERR=mdadm: ${CREATE_ERR:-не удалось создать $RAID_DEV}"
-    echo "RAID_OK=no"
+CREATE_RC=$?
+if [ "$CREATE_RC" -ne 0 ] || [ ! -b "$RAID_DEV" ]; then
+    echo "RAID_ERR=mdadm (rc=$CREATE_RC): ${CREATE_ERR:-не удалось создать $RAID_DEV}"
+    echo "RAID_STATUS=no"
     exit 0
 fi
 
@@ -691,13 +691,13 @@ mdadm --detail --scan 2>/dev/null | grep '^ARRAY' >> /etc/mdadm/mdadm.conf || tr
 
 MKFS_ERR=""
 case "$RAID_FS" in
-    xfs)   MKFS_ERR="$(mkfs.xfs -f "$RAID_DEV" 2>&1)" ;;
-    btrfs) MKFS_ERR="$(mkfs.btrfs -f "$RAID_DEV" 2>&1)" ;;
-    *)     MKFS_ERR="$(mkfs.ext4 -F "$RAID_DEV" 2>&1)" ;;
+    xfs)   MKFS_ERR="$(mkfs.xfs -f "$RAID_DEV" 2>&1)" ; MKFS_RC=$? ;;
+    btrfs) MKFS_ERR="$(mkfs.btrfs -f "$RAID_DEV" 2>&1)" ; MKFS_RC=$? ;;
+    *)     MKFS_ERR="$(mkfs.ext4 -F "$RAID_DEV" 2>&1)" ; MKFS_RC=$? ;;
 esac
-if [ $? -ne 0 ]; then
-    echo "RAID_ERR=mkfs.$RAID_FS: ${MKFS_ERR:-ошибка форматирования}"
-    echo "RAID_OK=no"
+if [ "$MKFS_RC" -ne 0 ]; then
+    echo "RAID_ERR=mkfs.$RAID_FS (rc=$MKFS_RC): ${MKFS_ERR:-ошибка форматирования}"
+    echo "RAID_STATUS=no"
     exit 0
 fi
 
@@ -707,21 +707,29 @@ echo "$RAID_DEV $RAID_MOUNT $RAID_FS defaults 0 0" >> /etc/fstab
 
 MNT_ERR="$(mount -a 2>&1)"
 if mountpoint -q "$RAID_MOUNT"; then
-    echo "RAID_OK=yes"
+    echo "RAID_STATUS=yes"
 else
     echo "RAID_ERR=mount: ${MNT_ERR:-не удалось смонтировать $RAID_MOUNT}"
-    echo "RAID_OK=no"
+    echo "RAID_STATUS=no"
 fi
 REMOTE_EOF
 )"
-        raid_err="$(printf '%s\n' "$raid_out" | awk -F= '/^RAID_ERR=/{sub(/^RAID_ERR=/, ""); print}' | tail -n 1)"
-        info_line "RAID настройка (уровень $RAID_LEVEL, ФС: $RAID_FS): диски=[${disks_joined:-none}] (кол-во: ${#RAID_DISKS[@]})"
-        if [[ "$raid_out" == *"RAID_OK=yes"* ]]; then
-            echo "yes"
+
+        err_val="$(printf '%s\n' "$raid_raw" | awk '/^RAID_ERR=/{sub(/^RAID_ERR=/, ""); print}' | tail -n 1)"
+        status_val="$(printf '%s\n' "$raid_raw" | awk -F= '/^RAID_STATUS=/{print $2}' | tail -n 1)"
+
+        if [ "$status_val" = "yes" ]; then
+            printf -v "$out_var" "yes"
             return 0
         else
-            [ -n "${raid_err:-}" ] && warn "$raid_err"
-            echo "no"
+            if [ -n "${err_val:-}" ]; then
+                warn "$err_val"
+            elif [ -n "${raid_raw:-}" ]; then
+                warn "$(printf '%s\n' "$raid_raw" | tail -n 1)"
+            else
+                warn "ssh_key_only / sudo на $USER_HQ_SRV@$IP_HQ_SRV:$SSH_PORT_HQ_SRV не вернул вывод"
+            fi
+            printf -v "$out_var" "no"
             return 1
         fi
     }
@@ -1058,7 +1066,7 @@ EOF
                 hqsrv_reasons+=("chrony на HQ-SRV сбой")
             fi
 
-            hqsrv_raid="$(apply_remote_raid | tail -n 1)"
+            apply_remote_raid hqsrv_raid || true
             [ "$hqsrv_raid" != "yes" ] && hqsrv_reasons+=("raid не собран или не смонтирован в $RAID_MOUNT")
 
             ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo bash -s" <<EOF >/dev/null 2>&1 || true
