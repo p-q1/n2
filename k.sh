@@ -86,6 +86,10 @@ mod2_run() {
         printf '\033[0;37m[%s]        %s\033[0m\n' "$(date '+%H:%M:%S')" "$*"
     }
 
+    raid_log() {
+        printf '\033[1;35m[%s] [RAID]\033[0m %s\n' "$(date '+%H:%M:%S')" "$*"
+    }
+
     dc_log() {
         printf '\033[1;34m[%s] [Samba DC]\033[0m %s\n' "$(date '+%H:%M:%S')" "$*"
     }
@@ -618,14 +622,20 @@ mod2_run() {
         esac
     }
 
-    # Возвращает "yes" или "no" в переменную результата, а ошибки пишет напрямую в терминал
+    # Подробное логирование всех этапов удалённой настройки RAID на HQ-SRV
     apply_remote_raid() {
         local out_var="$1"
-        local min_req_disks disks_joined raid_raw status_val err_val
+        local min_req_disks disks_joined raid_raw line status_val
         min_req_disks="$(raid_min_disks "$RAID_LEVEL")"
         disks_joined="${RAID_DISKS[*]:-}"
 
-        info_line "RAID настройка (уровень $RAID_LEVEL, ФС: $RAID_FS): диски=[${disks_joined:-none}] (кол-во: ${#RAID_DISKS[@]})"
+        raid_log "Старт настройки RAID на $USER_HQ_SRV@$IP_HQ_SRV:$SSH_PORT_HQ_SRV (уровень=$RAID_LEVEL, ФС=$RAID_FS, dev=$RAID_DEV, mount=$RAID_MOUNT, диски=[${disks_joined:-none}], кол-во=${#RAID_DISKS[@]})"
+
+        if ! ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo -n true" >/dev/null 2>&1; then
+            raid_log "ОШИБКА: нет доступа по SSH-ключу или sudo -n на $USER_HQ_SRV@$IP_HQ_SRV:$SSH_PORT_HQ_SRV"
+            printf -v "$out_var" "no"
+            return 1
+        fi
 
         raid_raw="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
             "sudo bash -s -- '$RAID_LEVEL' '$RAID_FS' '$min_req_disks' '$RAID_DEV' '$RAID_MOUNT' '$APT_OPTS' '$disks_joined'" <<'REMOTE_EOF' 2>&1 || true
@@ -637,6 +647,7 @@ RAID_MOUNT="$5"
 APT_OPTS="$6"
 DISKS_STR="$7"
 
+echo "RAID_LOG=установка пакетов mdadm и утилит ФС ($RAID_FS)..."
 apt-get $APT_OPTS update -y >/dev/null 2>&1 || true
 apt-get $APT_OPTS install -y mdadm e2fsprogs >/dev/null 2>&1 || true
 case "$RAID_FS" in
@@ -660,12 +671,14 @@ fi
 
 for d in "${DISKS[@]}"; do
     if [ ! -b "$d" ]; then
-        echo "RAID_ERR=устройство $d не найдено"
+        echo "RAID_ERR=устройство $d не найдено в /dev"
+        echo "RAID_LOG=текущие блочные устройства: $(lsblk -dn -o PATH,SIZE 2>/dev/null | tr '\n' '; ')"
         echo "RAID_STATUS=no"
         exit 0
     fi
 done
 
+echo "RAID_LOG=подготовка дисков (${DISKS[*]}): размонтирование и очистка старых меток/суперблоков"
 umount -f "$RAID_MOUNT" 2>/dev/null || true
 for d in "${DISKS[@]}"; do
     for part in "${d}"?* ; do
@@ -677,18 +690,22 @@ mdadm --stop "$RAID_DEV" 2>/dev/null || true
 mdadm --zero-superblock --force "${DISKS[@]}" 2>/dev/null || true
 wipefs --all --force "${DISKS[@]}" 2>/dev/null || true
 
+echo "RAID_LOG=выполняется mdadm --create $RAID_DEV --level=$RAID_LEVEL --raid-devices=${#DISKS[@]} ${DISKS[*]}"
 CREATE_ERR="$(mdadm --create "$RAID_DEV" --level="$RAID_LEVEL" --raid-devices="${#DISKS[@]}" "${DISKS[@]}" --run --yes 2>&1)"
 CREATE_RC=$?
 if [ "$CREATE_RC" -ne 0 ] || [ ! -b "$RAID_DEV" ]; then
-    echo "RAID_ERR=mdadm (rc=$CREATE_RC): ${CREATE_ERR:-не удалось создать $RAID_DEV}"
+    echo "RAID_ERR=mdadm --create завершился с кодом $CREATE_RC"
+    printf '%s\n' "$CREATE_ERR" | sed 's/^/RAID_DETAIL=/'
     echo "RAID_STATUS=no"
     exit 0
 fi
+echo "RAID_LOG=массив $RAID_DEV создан успешно"
 
 mkdir -p /etc/mdadm
 echo "DEVICE partitions" > /etc/mdadm/mdadm.conf
 mdadm --detail --scan 2>/dev/null | grep '^ARRAY' >> /etc/mdadm/mdadm.conf || true
 
+echo "RAID_LOG=форматирование $RAID_DEV в $RAID_FS..."
 MKFS_ERR=""
 case "$RAID_FS" in
     xfs)   MKFS_ERR="$(mkfs.xfs -f "$RAID_DEV" 2>&1)" ; MKFS_RC=$? ;;
@@ -696,39 +713,64 @@ case "$RAID_FS" in
     *)     MKFS_ERR="$(mkfs.ext4 -F "$RAID_DEV" 2>&1)" ; MKFS_RC=$? ;;
 esac
 if [ "$MKFS_RC" -ne 0 ]; then
-    echo "RAID_ERR=mkfs.$RAID_FS (rc=$MKFS_RC): ${MKFS_ERR:-ошибка форматирования}"
+    echo "RAID_ERR=mkfs.$RAID_FS завершился с кодом $MKFS_RC"
+    printf '%s\n' "$MKFS_ERR" | sed 's/^/RAID_DETAIL=/'
     echo "RAID_STATUS=no"
     exit 0
 fi
+echo "RAID_LOG=файловая система $RAID_FS создана на $RAID_DEV"
 
 mkdir -p "$RAID_MOUNT"
 sed -i "\|^$RAID_DEV[[:space:]]|d" /etc/fstab 2>/dev/null || true
 echo "$RAID_DEV $RAID_MOUNT $RAID_FS defaults 0 0" >> /etc/fstab
 
+echo "RAID_LOG=монтирование $RAID_MOUNT через mount -a..."
 MNT_ERR="$(mount -a 2>&1)"
 if mountpoint -q "$RAID_MOUNT"; then
+    echo "RAID_LOG=$RAID_MOUNT успешно смонтирован ($(df -h "$RAID_MOUNT" 2>/dev/null | tail -n 1))"
     echo "RAID_STATUS=yes"
 else
-    echo "RAID_ERR=mount: ${MNT_ERR:-не удалось смонтировать $RAID_MOUNT}"
+    echo "RAID_ERR=не удалось смонтировать $RAID_MOUNT"
+    printf '%s\n' "$MNT_ERR" | sed 's/^/RAID_DETAIL=/'
     echo "RAID_STATUS=no"
 fi
 REMOTE_EOF
 )"
 
-        err_val="$(printf '%s\n' "$raid_raw" | awk '/^RAID_ERR=/{sub(/^RAID_ERR=/, ""); print}' | tail -n 1)"
-        status_val="$(printf '%s\n' "$raid_raw" | awk -F= '/^RAID_STATUS=/{print $2}' | tail -n 1)"
+        status_val=""
+        while IFS= read -r line; do
+            case "$line" in
+                RAID_LOG=*)
+                    raid_log "${line#RAID_LOG=}"
+                    ;;
+                RAID_ERR=*)
+                    warn "${line#RAID_ERR=}"
+                    ;;
+                RAID_DETAIL=*)
+                    info_line "${line#RAID_DETAIL=}"
+                    ;;
+                RAID_STATUS=*)
+                    status_val="${line#RAID_STATUS=}"
+                    ;;
+                "")
+                    ;;
+                *)
+                    info_line "$line"
+                    ;;
+            esac
+        done <<EOF
+$raid_raw
+EOF
 
         if [ "$status_val" = "yes" ]; then
+            raid_log "RAID настройка завершена успешно"
             printf -v "$out_var" "yes"
             return 0
         else
-            if [ -n "${err_val:-}" ]; then
-                warn "$err_val"
-            elif [ -n "${raid_raw:-}" ]; then
-                warn "$(printf '%s\n' "$raid_raw" | tail -n 1)"
-            else
-                warn "ssh_key_only / sudo на $USER_HQ_SRV@$IP_HQ_SRV:$SSH_PORT_HQ_SRV не вернул вывод"
+            if [ -z "${status_val:-}" ]; then
+                warn "Команда настройки RAID не вернула RAID_STATUS (проверьте вывод выше и доступ по SSH/sudo)"
             fi
+            raid_log "RAID настройка завершена с ошибкой"
             printf -v "$out_var" "no"
             return 1
         fi
