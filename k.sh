@@ -622,7 +622,7 @@ mod2_run() {
         esac
     }
 
-    # Подробное логирование и ожидание появления устройств в /dev на HQ-SRV
+    # Короткая и понятная диагностика дисков/модулей/dmesg + ожидание устройств в /dev
     apply_remote_raid() {
         local out_var="$1"
         local min_req_disks disks_joined raid_raw line status_val
@@ -674,7 +674,7 @@ for d in "${DISKS[@]}"; do
     waited=0
     while [ ! -b "$d" ] && [ "$waited" -lt 20 ]; do
         if [ "$waited" -eq 3 ] || [ "$waited" -eq 10 ]; then
-            echo "RAID_LOG=устройство $d ещё не появилось (${waited}s) — пересканируем SCSI и udev..."
+            echo "RAID_LOG=устройство $d не появилось (${waited}s) — пересканируем SCSI и udev..."
             for h in /sys/class/scsi_host/host*/scan; do
                 [ -w "$h" ] && echo "- - -" > "$h" 2>/dev/null || true
             done
@@ -687,7 +687,14 @@ for d in "${DISKS[@]}"; do
 
     if [ ! -b "$d" ]; then
         echo "RAID_ERR=устройство $d не появилось в /dev за ${waited}s"
-        echo "RAID_LOG=текущие блочные устройства: $(lsblk -dn -o PATH,SIZE 2>/dev/null | tr '\n' '; ')"
+        echo "RAID_DETAIL=lsblk: $(lsblk -dn -o NAME,PATH,SIZE,TYPE 2>/dev/null | tr '\n' '; ')"
+        echo "RAID_DETAIL=by-id/by-path: $(ls /dev/disk/by-id/ /dev/disk/by-path/ 2>/dev/null | tr '\n' ' ' || true)"
+        echo "RAID_DETAIL=модули: $(lsmod | awk '/^(virtio_scsi|virtio_blk|sd_mod|scsi_mod|md_mod|raid)/{print $1}' | tr '\n' ' ')"
+        while IFS= read -r dline; do
+            [ -n "$dline" ] && echo "RAID_DETAIL=dmesg: $dline"
+        done <<EOF
+$(dmesg -T 2>/dev/null | grep -iE "sd|scsi|virtio|block|reset|offline|error" | tail -n 8 || true)
+EOF
         echo "RAID_STATUS=no"
         exit 0
     fi
@@ -713,7 +720,7 @@ CREATE_ERR="$(mdadm --create "$RAID_DEV" --level="$RAID_LEVEL" --raid-devices="$
 CREATE_RC=$?
 if [ "$CREATE_RC" -ne 0 ] || [ ! -b "$RAID_DEV" ]; then
     echo "RAID_ERR=mdadm --create завершился с кодом $CREATE_RC"
-    printf '%s\n' "$CREATE_ERR" | sed 's/^/RAID_DETAIL=/'
+    printf '%s\n' "$CREATE_ERR" | tail -n 5 | sed 's/^/RAID_DETAIL=/'
     echo "RAID_STATUS=no"
     exit 0
 fi
@@ -732,7 +739,7 @@ case "$RAID_FS" in
 esac
 if [ "$MKFS_RC" -ne 0 ]; then
     echo "RAID_ERR=mkfs.$RAID_FS завершился с кодом $MKFS_RC"
-    printf '%s\n' "$MKFS_ERR" | sed 's/^/RAID_DETAIL=/'
+    printf '%s\n' "$MKFS_ERR" | tail -n 5 | sed 's/^/RAID_DETAIL=/'
     echo "RAID_STATUS=no"
     exit 0
 fi
@@ -749,7 +756,7 @@ if mountpoint -q "$RAID_MOUNT"; then
     echo "RAID_STATUS=yes"
 else
     echo "RAID_ERR=не удалось смонтировать $RAID_MOUNT"
-    printf '%s\n' "$MNT_ERR" | sed 's/^/RAID_DETAIL=/'
+    printf '%s\n' "$MNT_ERR" | tail -n 5 | sed 's/^/RAID_DETAIL=/'
     echo "RAID_STATUS=no"
 fi
 REMOTE_EOF
