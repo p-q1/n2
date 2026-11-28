@@ -65,6 +65,10 @@ mod2_run() {
     local ISO_PATH="/dev/sr0"
     local ISO_MOUNT="/mnt/iso"
 
+    local SCRIPT_SELF_PATH="${BASH_SOURCE[0]:-}"
+    local SCRIPT_SELF_NAME=""
+    [ -n "$SCRIPT_SELF_PATH" ] && SCRIPT_SELF_NAME="$(basename "$SCRIPT_SELF_PATH")"
+
     local INVOCATION_CMD
     INVOCATION_CMD="$(fc -ln -1 2>/dev/null | sed 's/^[[:space:]]*//')"
 
@@ -78,6 +82,10 @@ mod2_run() {
 
     info_line() {
         printf '\033[0;37m[%s]        %s\033[0m\n' "$(date '+%H:%M:%S')" "$*"
+    }
+
+    dc_log() {
+        printf '\033[1;34m[%s] [Samba DC]\033[0m %s\n' "$(date '+%H:%M:%S')" "$*"
     }
 
     color_yn() {
@@ -170,16 +178,28 @@ mod2_run() {
         if [ "$role_mode" = "br-srv" ]; then
             entries=(
                 "hostnamectl set-hostname br-srv.${SEARCH_DOMAIN}"
-                "apt-get install -y task-samba-dc docker-engine docker-compose-v2 chrony ansible"
+                "nano /etc/hosts"
+                "echo \"${IP_BR_SRV} br-srv.${SEARCH_DOMAIN} br-srv\" >> /etc/hosts"
+                "nano /etc/resolv.conf"
+                "apt-get update && apt-get install -y task-samba-dc docker-engine docker-compose-v2 chrony ansible"
                 "samba-tool domain provision --use-rfc2307 --realm=${AD_REALM} --domain=${AD_DOMAIN} --dns-backend=SAMBA_INTERNAL --server-role=dc"
+                "nano /etc/samba/smb.conf"
+                "cat <<'EOF' > /etc/chrony.conf"
+                "server ${IP_ISP_EXT} iburst prefer"
                 "systemctl enable --now samba docker chronyd"
                 "samba-tool group add ${HQ_GROUP}"
+                "nano /etc/ansible/hosts"
                 "ansible all -m ping"
             )
         else
             entries=(
-                "apt-get install -y openssh-server chrony sudo iptables"
+                "apt-get update && apt-get install -y openssh-server chrony sudo iptables nfs-server"
+                "nano /etc/openssh/sshd_config"
+                "echo \"Port 2027\" >> /etc/openssh/sshd_config"
+                "nano /etc/chrony.conf"
                 "systemctl enable --now sshd chronyd"
+                "echo \"${NFS_EXPORT_DIR} ${HQ_CLI_NET}(rw,no_root_squash)\" >> /etc/exports"
+                "exportfs -arv"
                 "mount -a"
                 "iptables -t nat -L -n"
             )
@@ -202,16 +222,33 @@ mod2_run() {
         history -w "$hist_file" 2>/dev/null || true
 
         if [ -f "$hist_file" ]; then
-            local tmp1 tmp2
+            local tmp1 tmp2 tmp3
             tmp1="$(mktemp)"
             tmp2="$(mktemp)"
-            grep -vE '(curl|source[[:space:]]+<\(|bash[[:space:]]+<|модуль2|mod2)' "$hist_file" > "$tmp1" || true
+            tmp3="$(mktemp)"
+
+            grep -vE '^[[:space:]]*(source|\.)[[:space:]]+|^[[:space:]]*bash[[:space:]]+|^[[:space:]]*sh[[:space:]]+|curl[[:space:]]|wget[[:space:]]' "$hist_file" > "$tmp1" || true
+
             if [ -n "$INVOCATION_CMD" ]; then
                 grep -vF "$INVOCATION_CMD" "$tmp1" > "$tmp2" || true
             else
                 cp -f "$tmp1" "$tmp2"
             fi
-            \mv -f "$tmp2" "$hist_file"
+
+            if [ -n "$SCRIPT_SELF_PATH" ] || [ -n "$SCRIPT_SELF_NAME" ]; then
+                awk -v p="$SCRIPT_SELF_PATH" -v n="$SCRIPT_SELF_NAME" '
+                    {
+                        line = $0
+                        if (p != "" && index(line, p) > 0) next
+                        if (n != "" && index(line, n) > 0) next
+                        print line
+                    }
+                ' "$tmp2" > "$tmp3" || true
+            else
+                cp -f "$tmp2" "$tmp3"
+            fi
+
+            \mv -f "$tmp3" "$hist_file"
             rm -f "$tmp1" "$tmp2" 2>/dev/null || true
         fi
 
@@ -370,51 +407,78 @@ mod2_run() {
         local reason_out_var="$1"
         local err="" prov_log=""
         local br_fqdn="br-srv.${SEARCH_DOMAIN}"
+        local prov_log_file="/var/log/samba-provision.log"
 
+        dc_log "Шаг 1/6: установка hostname '${br_fqdn}' и запись в /etc/hosts (IP ${IP_BR_SRV})"
         hostnamectl set-hostname "$br_fqdn" 2>/dev/null || hostname "$br_fqdn" 2>/dev/null || true
         printf "127.0.0.1 localhost.localdomain localhost\n%s %s br-srv\n" "$IP_BR_SRV" "$br_fqdn" > /etc/hosts
 
+        dc_log "Шаг 2/6: временный /etc/resolv.conf (nameserver ${IP_HQ_SRV}, ${UPSTREAM_DNS})"
         apply_resolv_conf "$IP_HQ_SRV" "$UPSTREAM_DNS"
 
         if ! command -v samba-tool >/dev/null 2>&1; then
-            info_line "Samba: установка пакетов (task-samba-dc / samba-dc)..."
+            dc_log "Шаг 3/6: samba-tool не найден, устанавливаем пакеты Samba DC..."
             apt-get $APT_OPTS install -y task-samba-dc samba-client samba-winbind krb5-kdc 2>/dev/null || \
                 apt-get $APT_OPTS install -y samba-dc samba-client samba-winbind 2>/dev/null || \
                 apt-get $APT_OPTS install -y samba samba-client 2>/dev/null || true
+        else
+            dc_log "Шаг 3/6: samba-tool уже установлен ($(command -v samba-tool))"
         fi
 
         if ! command -v samba-tool >/dev/null 2>&1; then
+            dc_log "ОШИБКА: samba-tool отсутствует в системе после установки"
             printf -v "$reason_out_var" "samba: не установлен samba-tool"
             return 1
         fi
 
         if [ ! -f /var/lib/samba/private/sam.ldb ]; then
-            info_line "Samba: инициализация контроллера домена (samba-tool domain provision)..."
+            dc_log "Шаг 4/6: база /var/lib/samba/private/sam.ldb не найдена — готовим чистую инициализацию домена '${AD_REALM}' (${AD_DOMAIN})"
             systemctl stop samba samba-dc smb smbd nmbd winbind 2>/dev/null || true
             rm -f /etc/samba/smb.conf 2>/dev/null || true
             rm -rf /var/lib/samba /var/cache/samba 2>/dev/null || true
-            mkdir -p /var/lib/samba/sysvol
+            mkdir -p /var/lib/samba/sysvol /var/log
 
-            prov_log="$(samba-tool domain provision --use-rfc2307 \
+            dc_log "Шаг 4/6: запуск samba-tool domain provision (лог пишется в ${prov_log_file})..."
+            samba-tool domain provision --use-rfc2307 \
                 --realm="$AD_REALM" --domain="$AD_DOMAIN" --adminpass="$AD_ADMIN_PASS" \
-                --dns-backend=SAMBA_INTERNAL --server-role=dc < /dev/null 2>&1)" || {
-                err="$(printf '%s\n' "$prov_log" | tail -n 1)"
+                --dns-backend=SAMBA_INTERNAL --server-role=dc < /dev/null > "$prov_log_file" 2>&1 &
+            local prov_pid=$!
+            local dots=0
+            while kill -0 "$prov_pid" 2>/dev/null; do
+                dots=$((dots + 1))
+                local last_line
+                last_line="$(tail -n 1 "$prov_log_file" 2>/dev/null | tr -d '\r' || true)"
+                dc_log "provision выполняется (${dots}0s): ${last_line:-генерация схемы и каталога AD...}"
+                sleep 10
+            done
+            wait "$prov_pid"
+            local prov_rc=$?
+            prov_log="$(cat "$prov_log_file" 2>/dev/null || true)"
+            if [ "$prov_rc" -ne 0 ] || [ ! -f /var/lib/samba/private/sam.ldb ]; then
+                err="$(printf '%s\n' "$prov_log" | grep -v '^$' | tail -n 1)"
+                dc_log "ОШИБКА provision (код ${prov_rc}): ${err:-см. ${prov_log_file}}"
                 printf -v "$reason_out_var" "samba: provision (${err:-ошибка samba-tool})"
                 return 1
-            }
+            fi
+            dc_log "Шаг 4/6: provision успешно завершён, /var/lib/samba/private/sam.ldb создан"
+        else
+            dc_log "Шаг 4/6: база /var/lib/samba/private/sam.ldb уже существует, повторный provision пропущен"
         fi
 
         if [ -f /etc/samba/smb.conf ] && ! grep -q "dns forwarder" /etc/samba/smb.conf; then
+            dc_log "Шаг 5/6: добавляем 'dns forwarder = ${IP_HQ_SRV}' в /etc/samba/smb.conf"
             sed -i "/\[global\]/a \\\tdns forwarder = ${IP_HQ_SRV}" /etc/samba/smb.conf 2>/dev/null || true
         fi
 
         if [ -f /var/lib/samba/private/krb5.conf ]; then
+            dc_log "Шаг 5/6: копируем /var/lib/samba/private/krb5.conf в /etc/krb5.conf"
             cp -f /var/lib/samba/private/krb5.conf /etc/krb5.conf 2>/dev/null || true
         fi
 
+        dc_log "Шаг 5/6: переключаем /etc/resolv.conf на локальный DNS Samba (127.0.0.1) и резервный ${IP_HQ_SRV}"
         apply_resolv_conf "127.0.0.1" "$IP_HQ_SRV"
 
-        info_line "Samba: запуск службы и создание пользователей/группы ${HQ_GROUP}..."
+        dc_log "Шаг 6/6: запуск службы Samba и создание группы '${HQ_GROUP}' + пользователей hquser1..5"
         systemctl enable --now samba 2>/dev/null || systemctl enable --now samba-dc 2>/dev/null || true
         systemctl restart samba 2>/dev/null || systemctl restart samba-dc 2>/dev/null || true
 
@@ -431,10 +495,12 @@ mod2_run() {
         done
 
         if samba-tool group listmembers "$HQ_GROUP" >/dev/null 2>&1; then
+            dc_log "Шаг 6/6: контроллер домена готов, группа '${HQ_GROUP}' проверена"
             return 0
         fi
 
         err="$(samba-tool group listmembers "$HQ_GROUP" 2>&1 | tail -n 1 || true)"
+        dc_log "ОШИБКА проверки группы '${HQ_GROUP}': ${err:-проверь службу samba}"
         printf -v "$reason_out_var" "samba: группа $HQ_GROUP (${err:-проверь службу samba})"
         return 1
     }
@@ -825,13 +891,38 @@ case "$RAID_FS" in
 esac
 modprobe raid0 raid1 raid456 raid10 2>/dev/null || true
 
-CANDIDATES=()
-for d in /dev/sdb /dev/sdc /dev/sdd /dev/sde /dev/sdf; do
-    if [ -b "\$d" ]; then
-        sz=\$(lsblk -dn -o SIZE "\$d" 2>/dev/null | tr -d '[:space:]')
-        CANDIDATES+=("\${d}(\${sz:-?})")
+ROOT_SRC=\$(findmnt -n -o SOURCE / 2>/dev/null || true)
+BOOT_SRC=\$(findmnt -n -o SOURCE /boot 2>/dev/null || true)
+PROTECTED_DISKS=""
+for src in "\$ROOT_SRC" "\$BOOT_SRC"; do
+    [ -n "\$src" ] || continue
+    pk=\$(lsblk -no PKNAME "\$src" 2>/dev/null | head -n 1 || true)
+    if [ -n "\$pk" ]; then
+        PROTECTED_DISKS="\${PROTECTED_DISKS} \$pk "
+    else
+        bn=\$(basename "\$src" 2>/dev/null | sed -E 's/p?[0-9]+\$//')
+        [ -n "\$bn" ] && PROTECTED_DISKS="\${PROTECTED_DISKS} \$bn "
     fi
 done
+
+CANDIDATES=()
+while read -r name dtype size_b mountp; do
+    [ "\$dtype" = "disk" ] || continue
+    case "\$name" in
+        sr*|fd*|loop*|ram*|dm-*|md*) continue ;;
+    esac
+    case "\$PROTECTED_DISKS" in
+        *" \$name "*) continue ;;
+    esac
+    [ "\$mountp" = "/" ] || [ "\$mountp" = "/boot" ] && continue
+    dev="/dev/\$name"
+    [ -b "\$dev" ] || continue
+    [ "\${size_b:-0}" -gt 0 ] || continue
+    human_sz=\$(lsblk -dn -o SIZE "\$dev" 2>/dev/null | tr -d '[:space:]')
+    gb_val=\$(( size_b / 1000000000 ))
+    [ "\$gb_val" -eq 0 ] && gb_val=\$(( size_b / 1024 / 1024 ))"MB" || gb_val="\${gb_val}GB"
+    CANDIDATES+=("\${dev}(\${human_sz:-?}/\${gb_val})")
+done < <(lsblk -rnb -o NAME,TYPE,SIZE,MOUNTPOINT 2>/dev/null || true)
 
 echo "CANDIDATES_LIST=\${CANDIDATES[*]:-none}"
 echo "CANDIDATES_COUNT=\${#CANDIDATES[@]}"
@@ -856,7 +947,12 @@ fi
 
 if [ "\$RAID_READY" = "yes" ]; then
     echo "SELECTED_DISKS=\${SELECTED[*]}"
-    umount "$RAID_MOUNT" 2>/dev/null || true
+    for sdev in "\${SELECTED[@]}"; do
+        for part in /dev/\${sdev##*/}* ; do
+            [ -b "\$part" ] && [ "\$part" != "\$sdev" ] && umount -f "\$part" 2>/dev/null || true
+        done
+    done
+    umount -f "$RAID_MOUNT" 2>/dev/null || true
     mdadm --stop "$RAID_DEV" 2>/dev/null || true
     mdadm --zero-superblock --force "\${SELECTED[@]}" >/dev/null 2>&1 || true
     wipefs --all --force "\${SELECTED[@]}" >/dev/null 2>&1 || true
