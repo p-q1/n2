@@ -367,7 +367,6 @@ mod2_run() {
         local br_fqdn="br-srv.${SEARCH_DOMAIN}"
 
         hostnamectl set-hostname "$br_fqdn" 2>/dev/null || hostname "$br_fqdn" 2>/dev/null || true
-        sed -i "/[[:space:]]${br_fqdn}\b/d" /etc/hosts 2>/dev/null || true
         printf "127.0.0.1 localhost.localdomain localhost\n%s %s br-srv\n" "$IP_BR_SRV" "$br_fqdn" > /etc/hosts
 
         apply_resolv_conf "$IP_HQ_SRV" "$UPSTREAM_DNS"
@@ -389,9 +388,9 @@ mod2_run() {
             rm -rf /var/lib/samba /var/cache/samba 2>/dev/null || true
             mkdir -p /var/lib/samba/sysvol
 
-            prov_log="$(samba-tool domain provision --use-rfc2307 --interactive=no \
+            prov_log="$(samba-tool domain provision --use-rfc2307 \
                 --realm="$AD_REALM" --domain="$AD_DOMAIN" --adminpass="$AD_ADMIN_PASS" \
-                --dns-backend=SAMBA_INTERNAL --dns-forwarder="$IP_HQ_SRV" --server-role=dc 2>&1)" || {
+                --dns-backend=SAMBA_INTERNAL --dns-forwarder="$IP_HQ_SRV" --server-role=dc < /dev/null 2>&1)" || {
                 err="$(printf '%s\n' "$prov_log" | tail -n 1)"
                 printf -v "$reason_out_var" "samba: provision (${err:-ошибка samba-tool})"
                 return 1
@@ -565,9 +564,25 @@ mod2_run() {
             fi
         fi
 
-        local comp_out=""
-        comp_out="$(cd /root/testapp && (docker compose -p testapp up -d --remove-orphans 2>&1 || docker compose up -d 2>&1 || docker-compose up -d 2>&1))"
-        if [ $? -eq 0 ]; then
+        local comp_out="" comp_rc=1
+        if [ -f /root/testapp/compose.yaml ]; then
+            comp_out="$(cd /root/testapp && docker compose -p testapp up -d --remove-orphans 2>&1)"
+            comp_rc=$?
+        elif docker image inspect testapp:latest >/dev/null 2>&1 || docker images --format '{{.Repository}}' | grep -q .; then
+            local first_img
+            first_img="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -v '<none>' | head -n 1 || true)"
+            if [ -n "${first_img:-}" ]; then
+                docker rm -f testapp >/dev/null 2>&1 || true
+                comp_out="$(docker run -d --name testapp --restart unless-stopped "$first_img" 2>&1)"
+                comp_rc=$?
+            else
+                comp_out="нет compose.yaml и локальных образов docker"
+            fi
+        else
+            comp_out="compose.yaml в $ISO_MOUNT не найден"
+        fi
+
+        if [ "$comp_rc" -eq 0 ]; then
             docker_ok="yes"
         else
             local c_err
@@ -791,29 +806,19 @@ esac
 
 modprobe raid0 raid1 raid456 raid10 2>/dev/null || true
 
-SYS_DISKS=()
-for mp in "/" "/boot" "/boot/efi" "[SWAP]"; do
-    src=\$(lsblk -ln -o PKNAME,MOUNTPOINT 2>/dev/null | awk -v m="\$mp" '\$2==m {print \$1}' | head -n 1)
-    [ -n "\$src" ] && SYS_DISKS+=("/dev/\$src")
-    src2=\$(lsblk -ln -o NAME,MOUNTPOINT 2>/dev/null | awk -v m="\$mp" '\$2==m {print \$1}' | head -n 1)
-    [ -n "\$src2" ] && SYS_DISKS+=("/dev/\$src2")
-done
+ROOT_SRC=\$(findmnt -n -o SOURCE / 2>/dev/null || true)
+ROOT_DISK=\$(lsblk -no PKNAME "\$ROOT_SRC" 2>/dev/null | head -n 1 || true)
+[ -z "\$ROOT_DISK" ] && ROOT_DISK=\$(basename "\$ROOT_SRC" 2>/dev/null | sed 's/[0-9]*\$//' || true)
 
 CANDIDATES=()
-while read -r name dtype size; do
-    [ "\$dtype" = "disk" ] || continue
+for name in \$(lsblk -dn -o NAME,TYPE 2>/dev/null | awk '\$2=="disk" {print \$1}'); do
+    [ -z "\$name" ] && continue
+    [ "\$name" = "\$ROOT_DISK" ] && continue
     dev="/dev/\$name"
     [ -b "\$dev" ] || continue
-    skip="no"
-    for sd in "\${SYS_DISKS[@]:-}"; do
-        if [ -n "\$sd" ] && [[ "\$dev" == "\$sd"* || "\$sd" == "\$dev"* ]]; then
-            skip="yes"
-            break
-        fi
-    done
-    [ "\$skip" = "yes" ] && continue
-    CANDIDATES+=("\${dev}(\${size})")
-done < <(lsblk -dn -o NAME,TYPE,SIZE 2>/dev/null || true)
+    size=\$(lsblk -dn -o SIZE "\$dev" 2>/dev/null | tr -d '[:space:]')
+    CANDIDATES+=("\${dev}(\${size:-?})")
+done
 
 echo "CANDIDATES_LIST=\${CANDIDATES[*]:-none}"
 echo "CANDIDATES_COUNT=\${#CANDIDATES[@]}"
