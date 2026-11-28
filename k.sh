@@ -22,6 +22,7 @@ mod2_run() {
     local IP_ISP_EXT="172.16.1.1"
     local IP_HQ_RTR="172.16.1.2"
     local IP_BR_RTR="172.16.2.2"
+    local IP_BR_FW="172.16.2.1"
 
     local IP_HQ_SRV="192.168.100.2"
     local IP_BR_SRV="192.168.0.2"
@@ -33,6 +34,7 @@ mod2_run() {
     local USER_ISP="net_admin"
     local USER_HQ_RTR="net_admin"
     local USER_BR_RTR="net_admin"
+    local USER_BR_FW="net_admin"
 
     local SSH_PORT_HQ_SRV="2027"
     local SSH_PORT_BR_SRV="2027"
@@ -40,6 +42,7 @@ mod2_run() {
     local SSH_PORT_ISP="22"
     local SSH_PORT_HQ_RTR="22"
     local SSH_PORT_BR_RTR="22"
+    local SSH_PORT_BR_FW="22"
 
     local SSH_PASS="P@ssw0rd"
 
@@ -52,14 +55,14 @@ mod2_run() {
     local HQ_USER_PASS="P@ssw0rd123"
 
     local RAID_DEV="/dev/md0"
-    local RAID_LEVEL="0"
+    local RAID_LEVEL="5"
     local RAID_FS="ext4"
     local RAID_MOUNT="/raid"
     local NFS_EXPORT_DIR="/raid/nfs"
     local CLI_NFS_MOUNT="/mnt/nfs"
 
     local UPSTREAM_NTP="pool.ntp.org"
-    local ISO_PATH="/root/Additional.iso"
+    local ISO_PATH="/dev/sr0"
     local ISO_MOUNT="/mnt/iso"
 
     local INVOCATION_CMD
@@ -284,7 +287,7 @@ mod2_run() {
         hn="$(hostname -s 2>/dev/null || hostname)"
         log "[$hn] Подготовка пакетов, модулей ядра и SSH..."
 
-        if [[ "${hn,,}" == *isp* ]] || [[ "${hn,,}" == *rtr* ]]; then
+        if [[ "${hn,,}" == *isp* ]] || [[ "${hn,,}" == *rtr* ]] || [[ "${hn,,}" == *fw* ]]; then
             ssh_user="$USER_ISP"
         else
             ssh_user="$USER_HQ_SRV"
@@ -302,6 +305,8 @@ mod2_run() {
             target_port="$SSH_PORT_HQ_RTR"
         elif [[ "${hn,,}" == *br-rtr* ]]; then
             target_port="$SSH_PORT_BR_RTR"
+        elif [[ "${hn,,}" == *fw* ]]; then
+            target_port="$SSH_PORT_BR_FW"
         else
             target_port="22"
         fi
@@ -390,11 +395,15 @@ mod2_run() {
 
             prov_log="$(samba-tool domain provision --use-rfc2307 \
                 --realm="$AD_REALM" --domain="$AD_DOMAIN" --adminpass="$AD_ADMIN_PASS" \
-                --dns-backend=SAMBA_INTERNAL --dns-forwarder="$IP_HQ_SRV" --server-role=dc < /dev/null 2>&1)" || {
+                --dns-backend=SAMBA_INTERNAL --server-role=dc < /dev/null 2>&1)" || {
                 err="$(printf '%s\n' "$prov_log" | tail -n 1)"
                 printf -v "$reason_out_var" "samba: provision (${err:-ошибка samba-tool})"
                 return 1
             }
+        fi
+
+        if [ -f /etc/samba/smb.conf ] && ! grep -q "dns forwarder" /etc/samba/smb.conf; then
+            sed -i "/\[global\]/a \\\tdns forwarder = ${IP_HQ_SRV}" /etc/samba/smb.conf 2>/dev/null || true
         fi
 
         if [ -f /var/lib/samba/private/krb5.conf ]; then
@@ -483,10 +492,14 @@ mod2_run() {
         USER_BR_RTR=$(ask "Пользователь SSH на BR-RTR" "$USER_BR_RTR")
         SSH_PORT_BR_RTR=$(ask "Порт SSH на BR-RTR" "$SSH_PORT_BR_RTR")
 
+        IP_BR_FW=$(ask "IP-адрес BR-FW (fw)" "$IP_BR_FW")
+        USER_BR_FW=$(ask "Пользователь SSH на BR-FW" "$USER_BR_FW")
+        SSH_PORT_BR_FW=$(ask "Порт SSH на BR-FW" "$SSH_PORT_BR_FW")
+
         SSH_PORT_BR_SRV=$(ask "Порт SSH на BR-SRV" "$SSH_PORT_BR_SRV")
         SSH_PASS=$(ask_secret "Пароль SSH/sudo для узлов" "$SSH_PASS")
         AD_ADMIN_PASS=$(ask_secret "Пароль Administrator домена" "$AD_ADMIN_PASS")
-        ISO_PATH=$(ask "Путь к Additional.iso" "$ISO_PATH")
+        ISO_PATH=$(ask "Путь к ISO / sr0" "$ISO_PATH")
         UPSTREAM_NTP=$(ask "Вышестоящий NTP для ISP" "$UPSTREAM_NTP")
 
         printf '\n\033[1;33mПримечание по RAID на HQ-SRV (размер диска в ГБ не ограничен):\033[0m\n'
@@ -506,10 +519,13 @@ mod2_run() {
         apt-get $APT_OPTS update -y >/dev/null 2>&1 || true
 
         mkdir -p "$ISO_MOUNT"
-        if [ -f "$ISO_PATH" ]; then
-            mountpoint -q "$ISO_MOUNT" || mount -o loop "$ISO_PATH" "$ISO_MOUNT" 2>/dev/null || true
-        elif [ -b /dev/sr0 ]; then
-            mountpoint -q "$ISO_MOUNT" || mount -o ro /dev/sr0 "$ISO_MOUNT" 2>/dev/null || true
+        if [ -b /dev/sr0 ] && ! mountpoint -q "$ISO_MOUNT"; then
+            mount -o ro /dev/sr0 "$ISO_MOUNT" 2>/dev/null || true
+        fi
+        if [ -f "$ISO_PATH" ] && ! mountpoint -q "$ISO_MOUNT"; then
+            mount -o loop "$ISO_PATH" "$ISO_MOUNT" 2>/dev/null || true
+        elif [ -b "$ISO_PATH" ] && ! mountpoint -q "$ISO_MOUNT"; then
+            mount -o ro "$ISO_PATH" "$ISO_MOUNT" 2>/dev/null || true
         fi
 
         mkdir -p /root/.ssh && chmod 700 /root/.ssh
@@ -524,6 +540,7 @@ mod2_run() {
         ensure_remote_user_and_key "$USER_HQ_CLI" "$IP_HQ_CLI" "$SSH_PORT_HQ_CLI" "$pub_key" "$ans_pub" || true
         ensure_remote_user_and_key "$USER_HQ_RTR" "$IP_HQ_RTR" "$SSH_PORT_HQ_RTR" "$pub_key" "$ans_pub" || true
         ensure_remote_user_and_key "$USER_BR_RTR" "$IP_BR_RTR" "$SSH_PORT_BR_RTR" "$pub_key" "$ans_pub" || true
+        ensure_remote_user_and_key "$USER_BR_FW" "$IP_BR_FW" "$SSH_PORT_BR_FW" "$pub_key" "$ans_pub" || true
 
         # 3. [Задание 1 + Задание 6] Локальная настройка BR-SRV
         log "ПОДЛЮЧЕНИЕ BR-SRV (LOCAL)"
@@ -568,7 +585,7 @@ mod2_run() {
         if [ -f /root/testapp/compose.yaml ]; then
             comp_out="$(cd /root/testapp && docker compose -p testapp up -d --remove-orphans 2>&1)"
             comp_rc=$?
-        elif docker image inspect testapp:latest >/dev/null 2>&1 || docker images --format '{{.Repository}}' | grep -q .; then
+        elif docker images --format '{{.Repository}}' | grep -q .; then
             local first_img
             first_img="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -v '<none>' | head -n 1 || true)"
             if [ -n "${first_img:-}" ]; then
@@ -693,7 +710,7 @@ EOF
         [ "${#hqrtr_reasons[@]}" -gt 0 ] && hqrtr_r="$(printf '%s; ' "${hqrtr_reasons[@]}")" && hqrtr_r="${hqrtr_r%; }"
         summary_block "ПОДЛЮЧЕНИЕ BR-SRV -> HQ-RTR" "$hqrtr_r" "chrony - $hqrtr_chrony" "ping - $hqrtr_ping" "dnat - $hqrtr_dnat"
 
-        # 6. [Задание 8] BR-SRV -> BR-RTR
+        # 6. [Задание 8] BR-SRV -> BR-RTR & BR-FW
         log "ПОДЛЮЧЕНИЕ BR-SRV -> BR-RTR"
         local brrtr_ping="no" brrtr_chrony="no" brrtr_dnat="no" brrtr_reasons=()
         ping -c 1 -W 1 "$IP_BR_RTR" >/dev/null 2>&1 && brrtr_ping="yes" || brrtr_reasons+=("нет ping до $IP_BR_RTR")
@@ -797,27 +814,20 @@ EOF
             fi
 
             local raid_diag
-            raid_diag="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo bash -s" <<EOF 2>/dev/null || true
+            raid_diag="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo bash -s" <<EOF 2>&1 || true
 apt-get $APT_OPTS install -y mdadm e2fsprogs >/dev/null 2>&1 || true
 case "$RAID_FS" in
     xfs)   apt-get $APT_OPTS install -y xfsprogs >/dev/null 2>&1 || true ;;
     btrfs) apt-get $APT_OPTS install -y btrfsprogs >/dev/null 2>&1 || true ;;
 esac
-
 modprobe raid0 raid1 raid456 raid10 2>/dev/null || true
 
-ROOT_SRC=\$(findmnt -n -o SOURCE / 2>/dev/null || true)
-ROOT_DISK=\$(lsblk -no PKNAME "\$ROOT_SRC" 2>/dev/null | head -n 1 || true)
-[ -z "\$ROOT_DISK" ] && ROOT_DISK=\$(basename "\$ROOT_SRC" 2>/dev/null | sed 's/[0-9]*\$//' || true)
-
 CANDIDATES=()
-for name in \$(lsblk -dn -o NAME,TYPE 2>/dev/null | awk '\$2=="disk" {print \$1}'); do
-    [ -z "\$name" ] && continue
-    [ "\$name" = "\$ROOT_DISK" ] && continue
-    dev="/dev/\$name"
-    [ -b "\$dev" ] || continue
-    size=\$(lsblk -dn -o SIZE "\$dev" 2>/dev/null | tr -d '[:space:]')
-    CANDIDATES+=("\${dev}(\${size:-?})")
+for d in /dev/sdb /dev/sdc /dev/sdd /dev/sde /dev/sdf; do
+    if [ -b "\$d" ]; then
+        sz=\$(lsblk -dn -o SIZE "\$d" 2>/dev/null | tr -d '[:space:]')
+        CANDIDATES+=("\${d}(\${sz:-?})")
+    fi
 done
 
 echo "CANDIDATES_LIST=\${CANDIDATES[*]:-none}"
@@ -851,7 +861,7 @@ if [ "\$RAID_READY" = "yes" ]; then
     if [ -b "$RAID_DEV" ]; then
         mkdir -p /etc/mdadm
         echo "DEVICE partitions" > /etc/mdadm/mdadm.conf
-        mdadm --detail --scan 2>/dev/null | awk '/ARRAY/ {print}' >> /etc/mdadm/mdadm.conf || true
+        mdadm --detail --scan 2>/dev/null | grep '^ARRAY' >> /etc/mdadm/mdadm.conf || true
         case "$RAID_FS" in
             xfs)   mkfs.xfs -f "$RAID_DEV" >/dev/null 2>&1 || true ;;
             btrfs) mkfs.btrfs -f "$RAID_DEV" >/dev/null 2>&1 || true ;;
@@ -1060,6 +1070,7 @@ hq-cli ansible_host=$IP_HQ_CLI ansible_user=$USER_HQ_CLI ansible_port=$SSH_PORT_
 [routers]
 hq-rtr ansible_host=$IP_HQ_RTR ansible_user=$USER_HQ_RTR ansible_port=$SSH_PORT_HQ_RTR ansible_become=true ansible_become_method=sudo
 br-rtr ansible_host=$IP_BR_RTR ansible_user=$USER_BR_RTR ansible_port=$SSH_PORT_BR_RTR ansible_become=true ansible_become_method=sudo
+br-fw ansible_host=$IP_BR_FW ansible_user=$USER_BR_FW ansible_port=$SSH_PORT_BR_FW ansible_become=true ansible_become_method=sudo
 
 [all:vars]
 ansible_python_interpreter=/usr/bin/python3
