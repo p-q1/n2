@@ -622,7 +622,7 @@ mod2_run() {
         esac
     }
 
-    # Подробное логирование всех этапов удалённой настройки RAID на HQ-SRV
+    # Подробное логирование и ожидание появления устройств в /dev на HQ-SRV
     apply_remote_raid() {
         local out_var="$1"
         local min_req_disks disks_joined raid_raw line status_val
@@ -669,12 +669,30 @@ if [ "$RAID_LEVEL" = "10" ] && [ $(( ${#DISKS[@]} % 2 )) -ne 0 ]; then
     exit 0
 fi
 
+echo "RAID_LOG=ожидание появления устройств в /dev: ${DISKS[*]}"
 for d in "${DISKS[@]}"; do
+    waited=0
+    while [ ! -b "$d" ] && [ "$waited" -lt 20 ]; do
+        if [ "$waited" -eq 3 ] || [ "$waited" -eq 10 ]; then
+            echo "RAID_LOG=устройство $d ещё не появилось (${waited}s) — пересканируем SCSI и udev..."
+            for h in /sys/class/scsi_host/host*/scan; do
+                [ -w "$h" ] && echo "- - -" > "$h" 2>/dev/null || true
+            done
+            udevadm trigger --subsystem-match=block --action=add 2>/dev/null || true
+            udevadm settle --timeout=3 2>/dev/null || true
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+
     if [ ! -b "$d" ]; then
-        echo "RAID_ERR=устройство $d не найдено в /dev"
+        echo "RAID_ERR=устройство $d не появилось в /dev за ${waited}s"
         echo "RAID_LOG=текущие блочные устройства: $(lsblk -dn -o PATH,SIZE 2>/dev/null | tr '\n' '; ')"
         echo "RAID_STATUS=no"
         exit 0
+    fi
+    if [ "$waited" -gt 0 ]; then
+        echo "RAID_LOG=устройство $d появилось через ${waited}s"
     fi
 done
 
