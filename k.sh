@@ -12,7 +12,7 @@ mod2_run() {
     trap 'set +u' RETURN
 
     export DEBIAN_FRONTEND=noninteractive
-    local APT_OPTS="-o DPkg::Lock::Timeout=3 -o Acquire::Retries=1"
+    local APT_OPTS="-o DPkg::Lock::Timeout=3 -o Acquire::Retries=0 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10"
 
     if [ "$EUID" -ne 0 ]; then
         echo "Ошибка: требуются права root (выполните sudo -i)."
@@ -377,9 +377,10 @@ mod2_run() {
         apply_resolv_conf "$IP_HQ_SRV" "$UPSTREAM_DNS"
 
         if ! command -v samba-tool >/dev/null 2>&1; then
-            apt-get $APT_OPTS install -y task-samba-dc samba-client samba-winbind krb5-kdc >/dev/null 2>&1 || \
-                apt-get $APT_OPTS install -y samba-dc samba-client samba-winbind >/dev/null 2>&1 || \
-                apt-get $APT_OPTS install -y samba samba-client >/dev/null 2>&1 || true
+            info_line "Samba: установка пакетов (task-samba-dc / samba-dc)..."
+            apt-get $APT_OPTS install -y task-samba-dc samba-client samba-winbind krb5-kdc 2>/dev/null || \
+                apt-get $APT_OPTS install -y samba-dc samba-client samba-winbind 2>/dev/null || \
+                apt-get $APT_OPTS install -y samba samba-client 2>/dev/null || true
         fi
 
         if ! command -v samba-tool >/dev/null 2>&1; then
@@ -388,6 +389,7 @@ mod2_run() {
         fi
 
         if [ ! -f /var/lib/samba/private/sam.ldb ]; then
+            info_line "Samba: инициализация контроллера домена (samba-tool domain provision)..."
             systemctl stop samba samba-dc smb smbd nmbd winbind 2>/dev/null || true
             rm -f /etc/samba/smb.conf 2>/dev/null || true
             rm -rf /var/lib/samba /var/cache/samba 2>/dev/null || true
@@ -412,6 +414,7 @@ mod2_run() {
 
         apply_resolv_conf "127.0.0.1" "$IP_HQ_SRV"
 
+        info_line "Samba: запуск службы и создание пользователей/группы ${HQ_GROUP}..."
         systemctl enable --now samba 2>/dev/null || systemctl enable --now samba-dc 2>/dev/null || true
         systemctl restart samba 2>/dev/null || systemctl restart samba-dc 2>/dev/null || true
 
@@ -585,7 +588,7 @@ mod2_run() {
         if [ -f /root/testapp/compose.yaml ]; then
             comp_out="$(cd /root/testapp && docker compose -p testapp up -d --remove-orphans 2>&1)"
             comp_rc=$?
-        elif docker images --format '{{.Repository}}' | grep -q .; then
+        elif docker image inspect testapp:latest >/dev/null 2>&1 || docker images --format '{{.Repository}}' | grep -q .; then
             local first_img
             first_img="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -v '<none>' | head -n 1 || true)"
             if [ -n "${first_img:-}" ]; then
@@ -710,7 +713,7 @@ EOF
         [ "${#hqrtr_reasons[@]}" -gt 0 ] && hqrtr_r="$(printf '%s; ' "${hqrtr_reasons[@]}")" && hqrtr_r="${hqrtr_r%; }"
         summary_block "ПОДЛЮЧЕНИЕ BR-SRV -> HQ-RTR" "$hqrtr_r" "chrony - $hqrtr_chrony" "ping - $hqrtr_ping" "dnat - $hqrtr_dnat"
 
-        # 6. [Задание 8] BR-SRV -> BR-RTR & BR-FW
+        # 6. [Задание 8] BR-SRV -> BR-RTR
         log "ПОДЛЮЧЕНИЕ BR-SRV -> BR-RTR"
         local brrtr_ping="no" brrtr_chrony="no" brrtr_dnat="no" brrtr_reasons=()
         ping -c 1 -W 1 "$IP_BR_RTR" >/dev/null 2>&1 && brrtr_ping="yes" || brrtr_reasons+=("нет ping до $IP_BR_RTR")
