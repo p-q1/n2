@@ -895,7 +895,15 @@ EOF
             fi
 
             local raid_diag
-            raid_diag="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo bash -s" <<EOF 2>&1 || true
+            raid_diag="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
+                "sudo bash -s -- '$RAID_LEVEL' '$RAID_FS' '$min_req_disks' '$RAID_DEV' '$RAID_MOUNT' '$APT_OPTS'" <<'REMOTE_EOF' 2>&1 || true
+RAID_LEVEL="$1"
+RAID_FS="$2"
+min_req_disks="$3"
+RAID_DEV="$4"
+RAID_MOUNT="$5"
+APT_OPTS="$6"
+
 apt-get $APT_OPTS install -y mdadm e2fsprogs >/dev/null 2>&1 || true
 case "$RAID_FS" in
     xfs)   apt-get $APT_OPTS install -y xfsprogs >/dev/null 2>&1 || true ;;
@@ -903,80 +911,79 @@ case "$RAID_FS" in
 esac
 modprobe raid0 raid1 raid456 raid10 2>/dev/null || true
 
-ROOT_SRC=\$(findmnt -n -o SOURCE / 2>/dev/null || true)
-BOOT_SRC=\$(findmnt -n -o SOURCE /boot 2>/dev/null || true)
+ROOT_SRC="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+BOOT_SRC="$(findmnt -n -o SOURCE /boot 2>/dev/null || true)"
 PROTECTED_DISKS=""
-for src in "\$ROOT_SRC" "\$BOOT_SRC"; do
-    [ -n "\$src" ] || continue
-    pk=\$(lsblk -no PKNAME "\$src" 2>/dev/null | head -n 1 || true)
-    if [ -n "\$pk" ]; then
-        PROTECTED_DISKS="\${PROTECTED_DISKS} \$pk "
+for src in "$ROOT_SRC" "$BOOT_SRC"; do
+    [ -n "$src" ] || continue
+    pk="$(lsblk -no PKNAME "$src" 2>/dev/null | head -n 1 || true)"
+    if [ -n "$pk" ]; then
+        PROTECTED_DISKS="${PROTECTED_DISKS} $pk "
     else
-        bn=\$(basename "\$src" 2>/dev/null | sed -E 's/p?[0-9]+\$//')
-        [ -n "\$bn" ] && PROTECTED_DISKS="\${PROTECTED_DISKS} \$bn "
+        bn="$(basename "$src" 2>/dev/null | sed -E 's/p?[0-9]+$//')"
+        [ -n "$bn" ] && PROTECTED_DISKS="${PROTECTED_DISKS} $bn "
     fi
 done
 
 CANDIDATES=()
-while read -r name dtype size_b mountp; do
-    [ "\$dtype" = "disk" ] || continue
-    case "\$name" in
+while read -r name dtype size_b; do
+    [ "$dtype" = "disk" ] || continue
+    case "$name" in
         sr*|fd*|loop*|ram*|dm-*|md*) continue ;;
     esac
-    case "\$PROTECTED_DISKS" in
-        *" \$name "*) continue ;;
+    case "$PROTECTED_DISKS" in
+        *" $name "*) continue ;;
     esac
-    [ "\$mountp" = "/" ] || [ "\$mountp" = "/boot" ] && continue
-    dev="/dev/\$name"
-    [ -b "\$dev" ] || continue
-    [ "\${size_b:-0}" -gt 0 ] || continue
-    has_sys_child=\$(lsblk -rnb -o MOUNTPOINT "\$dev" 2>/dev/null | grep -E '^(/|/boot)$' || true)
-    [ -n "\$has_sys_child" ] && continue
-    human_sz=\$(lsblk -dn -o SIZE "\$dev" 2>/dev/null | tr -d '[:space:]')
-    fstype_info=\$(lsblk -dn -o FSTYPE "\$dev" 2>/dev/null | tr -d '[:space:]')
-    if [ "\$size_b" -ge 1000000000000 ]; then
-        sz_tag="\$(awk -v b="\$size_b" 'BEGIN {printf "%.1fTB", b/1000000000000}')"
-    elif [ "\$size_b" -ge 1000000000 ]; then
-        sz_tag="\$(awk -v b="\$size_b" 'BEGIN {printf "%.1fGB", b/1000000000}')"
+    dev="/dev/$name"
+    [ -b "$dev" ] || continue
+    [ "${size_b:-0}" -gt 0 ] || continue
+    has_sys_child="$(lsblk -rnb -o MOUNTPOINT "$dev" 2>/dev/null | grep -E '^(/|/boot)$' || true)"
+    [ -n "$has_sys_child" ] && continue
+    human_sz="$(lsblk -dn -o SIZE "$dev" 2>/dev/null | tr -d '[:space:]')"
+    fstype_info="$(lsblk -dn -o FSTYPE "$dev" 2>/dev/null | tr -d '[:space:]')"
+    if [ "$size_b" -ge 1000000000000 ]; then
+        sz_tag="$(awk -v b="$size_b" 'BEGIN {printf "%.1fTB", b/1000000000000}')"
+    elif [ "$size_b" -ge 1000000000 ]; then
+        sz_tag="$(awk -v b="$size_b" 'BEGIN {printf "%.1fGB", b/1000000000}')"
     else
-        sz_tag="\$(( size_b / 1024 / 1024 ))MB"
+        sz_tag="$(( size_b / 1024 / 1024 ))MB"
     fi
-    CANDIDATES+=("\${dev}(\${human_sz:-?}/\${sz_tag}\${fstype_info:+:\${fstype_info}})")
-done < <(lsblk -rnb -o NAME,TYPE,SIZE,MOUNTPOINT 2>/dev/null || true)
+    CANDIDATES+=("${dev}(${human_sz:-?}/${sz_tag}${fstype_info:+:${fstype_info}})")
+done < <(lsblk -rnb -o NAME,TYPE,SIZE 2>/dev/null || true)
 
-echo "CANDIDATES_LIST=\${CANDIDATES[*]:-none}"
-echo "CANDIDATES_COUNT=\${#CANDIDATES[@]}"
+echo "CANDIDATES_LIST=${CANDIDATES[*]:-none}"
+echo "CANDIDATES_COUNT=${#CANDIDATES[@]}"
 
 RAID_READY="no"
 SELECTED=()
 if [ "$RAID_LEVEL" = "10" ]; then
-    if [ "\${#CANDIDATES[@]}" -ge $min_req_disks ] && [ \$(( \${#CANDIDATES[@]} % 2 )) -eq 0 ]; then
-        for item in "\${CANDIDATES[@]}"; do SELECTED+=("\${item%%(*}"); done
+    if [ "${#CANDIDATES[@]}" -ge "$min_req_disks" ] && [ $(( ${#CANDIDATES[@]} % 2 )) -eq 0 ]; then
+        for item in "${CANDIDATES[@]}"; do SELECTED+=("${item%%(*}"); done
         RAID_READY="yes"
     else
-        echo "RAID_REASON=нужно чётное число дисков от $min_req_disks (найдено: \${#CANDIDATES[@]})"
+        echo "RAID_REASON=нужно чётное число дисков от $min_req_disks (найдено: ${#CANDIDATES[@]})"
     fi
 else
-    if [ "\${#CANDIDATES[@]}" -ge $min_req_disks ]; then
-        for item in "\${CANDIDATES[@]:0:$min_req_disks}"; do SELECTED+=("\${item%%(*}"); done
+    if [ "${#CANDIDATES[@]}" -ge "$min_req_disks" ]; then
+        for item in "${CANDIDATES[@]:0:$min_req_disks}"; do SELECTED+=("${item%%(*}"); done
         RAID_READY="yes"
     else
-        echo "RAID_REASON=недостаточно дисков для RAID $RAID_LEVEL (нужно от $min_req_disks, найдено: \${#CANDIDATES[@]})"
+        echo "RAID_REASON=недостаточно дисков для RAID $RAID_LEVEL (нужно от $min_req_disks, найдено: ${#CANDIDATES[@]})"
     fi
 fi
 
-if [ "\$RAID_READY" = "yes" ]; then
-    echo "SELECTED_DISKS=\${SELECTED[*]}"
-    for sdev in "\${SELECTED[@]}"; do
-        for part in /dev/\${sdev##*/}* ; do
-            [ -b "\$part" ] && [ "\$part" != "\$sdev" ] && umount -f "\$part" 2>/dev/null || true
+if [ "$RAID_READY" = "yes" ]; then
+    echo "SELECTED_DISKS=${SELECTED[*]}"
+    for sdev in "${SELECTED[@]}"; do
+        for part in /dev/${sdev##*/}* ; do
+            [ -b "$part" ] && [ "$part" != "$sdev" ] && umount -f "$part" 2>/dev/null || true
         done
     done
     umount -f "$RAID_MOUNT" 2>/dev/null || true
     mdadm --stop "$RAID_DEV" 2>/dev/null || true
-    mdadm --zero-superblock --force "\${SELECTED[@]}" >/dev/null 2>&1 || true
-    wipefs --all --force "\${SELECTED[@]}" >/dev/null 2>&1 || true
-    mdadm --create "$RAID_DEV" --level=$RAID_LEVEL --raid-devices=\${#SELECTED[@]} "\${SELECTED[@]}" --run --yes >/dev/null 2>&1 || true
+    mdadm --zero-superblock --force "${SELECTED[@]}" >/dev/null 2>&1 || true
+    wipefs --all --force "${SELECTED[@]}" >/dev/null 2>&1 || true
+    mdadm --create "$RAID_DEV" --level="$RAID_LEVEL" --raid-devices="${#SELECTED[@]}" "${SELECTED[@]}" --run --yes >/dev/null 2>&1 || true
     if [ -b "$RAID_DEV" ]; then
         mkdir -p /etc/mdadm
         echo "DEVICE partitions" > /etc/mdadm/mdadm.conf
@@ -994,7 +1001,7 @@ if [ "\$RAID_READY" = "yes" ]; then
 fi
 
 mountpoint -q "$RAID_MOUNT" && echo "RAID_OK=yes" || echo "RAID_OK=no"
-EOF
+REMOTE_EOF
 )"
             local c_list c_cnt s_disks r_reason
             c_list="$(printf '%s\n' "$raid_diag" | awk -F= '/^CANDIDATES_LIST=/{print $2}')"
