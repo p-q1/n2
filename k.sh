@@ -56,6 +56,8 @@ mod2_run() {
 
     local RAID_DEV="/dev/md0"
     local RAID_LEVEL="5"
+    local RAID_DISK_COUNT="3"
+    local RAID_DISKS=()
     local RAID_FS="ext4"
     local RAID_MOUNT="/raid"
     local NFS_EXPORT_DIR="/raid/nfs"
@@ -167,6 +169,16 @@ mod2_run() {
             6)  echo "RAID 6: минимум 4 диска (двойная чётность)." ;;
             10) echo "RAID 10: минимум 4 диска, чётное количество (зеркало поверх страйпа)." ;;
             *)  echo "Уровень не распознан — проверьте значение (0, 1, 5, 6, 10)." ;;
+        esac
+    }
+
+    normalize_disk_dev() {
+        local d="$1"
+        d="${d//[[:space:]]/}"
+        [ -z "$d" ] && return 1
+        case "$d" in
+            /dev/*) echo "$d" ;;
+            *)      echo "/dev/$d" ;;
         esac
     }
 
@@ -403,6 +415,18 @@ mod2_run() {
             -o ConnectTimeout=2 -P "$port" "$@"
     }
 
+    print_remote_lsblk() {
+        echo ""
+        echo "=== ВЫВОД lsblk НА HQ-SRV ($USER_HQ_SRV@$IP_HQ_SRV:$SSH_PORT_HQ_SRV) ==="
+        if ! ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "lsblk" 2>/dev/null; then
+            sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o NumberOfPasswordPrompts=1 -o ConnectTimeout=2 -o PreferredAuthentications=password \
+                -o PubkeyAuthentication=no -p "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "lsblk" 2>/dev/null || \
+                echo "(не удалось прочитать lsblk с HQ-SRV — проверьте доступ по SSH)"
+        fi
+        echo "================================================================="
+    }
+
     configure_samba_dc() {
         local reason_out_var="$1"
         local err="" prov_log=""
@@ -583,14 +607,37 @@ mod2_run() {
         ISO_PATH=$(ask "Путь к ISO / sr0" "$ISO_PATH")
         UPSTREAM_NTP=$(ask "Вышестоящий NTP для ISP" "$UPSTREAM_NTP")
 
-        printf '\n\033[1;33mПримечание по RAID на HQ-SRV (размер диска в ГБ не ограничен):\033[0m\n'
+        printf '\n\033[1;33mПримечание по RAID на HQ-SRV:\033[0m\n'
         echo "  - RAID 0: минимум 2 диска"
         echo "  - RAID 1: минимум 2 диска"
         echo "  - RAID 5: минимум 3 диска"
         echo "  - RAID 6: минимум 4 диска"
         echo "  - RAID 10: минимум 4 диска (чётное число)"
+
         RAID_LEVEL=$(ask "Уровень RAID для HQ-SRV (0/1/5/6/10)" "$RAID_LEVEL")
         info_line "$(raid_reqs_note "$RAID_LEVEL")"
+
+        print_remote_lsblk
+
+        RAID_DISK_COUNT=$(ask "Текущее количество используемых дисков" "$RAID_DISK_COUNT")
+        case "$RAID_DISK_COUNT" in
+            ''|*[!0-9]*)
+                warn "Некорректное число дисков '$RAID_DISK_COUNT', используется 3"
+                RAID_DISK_COUNT="3"
+                ;;
+        esac
+
+        RAID_DISKS=()
+        local d_idx=1 d_input d_norm
+        while [ "$d_idx" -le "$RAID_DISK_COUNT" ]; do
+            d_input=$(ask "Название диска #$d_idx (например sdb или /dev/sdb)" "")
+            d_norm="$(normalize_disk_dev "$d_input")"
+            if [ -n "${d_norm:-}" ]; then
+                RAID_DISKS+=("$d_norm")
+            fi
+            d_idx=$((d_idx + 1))
+        done
+
         RAID_FS=$(ask "Файловая система RAID (ext4/xfs/btrfs)" "$RAID_FS")
         case "${RAID_FS,,}" in
             ext4|xfs|btrfs) RAID_FS="${RAID_FS,,}" ;;
@@ -860,6 +907,8 @@ EOF
         if ! ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo -n true" >/dev/null 2>&1; then
             hqsrv_reasons+=("ssh по ключу/sudo на $USER_HQ_SRV@$IP_HQ_SRV:$SSH_PORT_HQ_SRV не прошёл")
         else
+            print_remote_lsblk
+
             if [ -d "$ISO_MOUNT/web" ]; then
                 scp_key_only "$SSH_PORT_HQ_SRV" -r "$ISO_MOUNT/web" "$USER_HQ_SRV@$IP_HQ_SRV:/tmp/web_src" >/dev/null 2>&1 || true
             fi
@@ -894,15 +943,17 @@ EOF
                 hqsrv_reasons+=("chrony на HQ-SRV сбой")
             fi
 
+            local disks_joined="${RAID_DISKS[*]:-}"
             local raid_diag
             raid_diag="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
-                "sudo bash -s -- '$RAID_LEVEL' '$RAID_FS' '$min_req_disks' '$RAID_DEV' '$RAID_MOUNT' '$APT_OPTS'" <<'REMOTE_EOF' 2>&1 || true
+                "sudo bash -s -- '$RAID_LEVEL' '$RAID_FS' '$min_req_disks' '$RAID_DEV' '$RAID_MOUNT' '$APT_OPTS' '$disks_joined'" <<'REMOTE_EOF' 2>&1 || true
 RAID_LEVEL="$1"
 RAID_FS="$2"
 min_req_disks="$3"
 RAID_DEV="$4"
 RAID_MOUNT="$5"
 APT_OPTS="$6"
+DISKS_STR="$7"
 
 apt-get $APT_OPTS install -y mdadm e2fsprogs >/dev/null 2>&1 || true
 case "$RAID_FS" in
@@ -911,69 +962,40 @@ case "$RAID_FS" in
 esac
 modprobe raid0 raid1 raid456 raid10 2>/dev/null || true
 
-ROOT_SRC="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
-BOOT_SRC="$(findmnt -n -o SOURCE /boot 2>/dev/null || true)"
-PROTECTED_DISKS=""
-for src in "$ROOT_SRC" "$BOOT_SRC"; do
-    [ -n "$src" ] || continue
-    pk="$(lsblk -no PKNAME "$src" 2>/dev/null | head -n 1 || true)"
-    if [ -n "$pk" ]; then
-        PROTECTED_DISKS="${PROTECTED_DISKS} $pk "
+read -r -a RAW_DISKS <<< "$DISKS_STR"
+SELECTED=()
+MISSING_DISKS=()
+for d in "${RAW_DISKS[@]}"; do
+    [ -z "$d" ] && continue
+    if [ -b "$d" ]; then
+        SELECTED+=("$d")
     else
-        bn="$(basename "$src" 2>/dev/null | sed -E 's/p?[0-9]+$//')"
-        [ -n "$bn" ] && PROTECTED_DISKS="${PROTECTED_DISKS} $bn "
+        MISSING_DISKS+=("$d")
     fi
 done
 
-CANDIDATES=()
-while read -r name dtype size_b; do
-    [ "$dtype" = "disk" ] || continue
-    case "$name" in
-        sr*|fd*|loop*|ram*|dm-*|md*) continue ;;
-    esac
-    case "$PROTECTED_DISKS" in
-        *" $name "*) continue ;;
-    esac
-    dev="/dev/$name"
-    [ -b "$dev" ] || continue
-    [ "${size_b:-0}" -gt 0 ] || continue
-    has_sys_child="$(lsblk -rnb -o MOUNTPOINT "$dev" 2>/dev/null | grep -E '^(/|/boot)$' || true)"
-    [ -n "$has_sys_child" ] && continue
-    human_sz="$(lsblk -dn -o SIZE "$dev" 2>/dev/null | tr -d '[:space:]')"
-    fstype_info="$(lsblk -dn -o FSTYPE "$dev" 2>/dev/null | tr -d '[:space:]')"
-    if [ "$size_b" -ge 1000000000000 ]; then
-        sz_tag="$(awk -v b="$size_b" 'BEGIN {printf "%.1fTB", b/1000000000000}')"
-    elif [ "$size_b" -ge 1000000000 ]; then
-        sz_tag="$(awk -v b="$size_b" 'BEGIN {printf "%.1fGB", b/1000000000}')"
-    else
-        sz_tag="$(( size_b / 1024 / 1024 ))MB"
-    fi
-    CANDIDATES+=("${dev}(${human_sz:-?}/${sz_tag}${fstype_info:+:${fstype_info}})")
-done < <(lsblk -rnb -o NAME,TYPE,SIZE 2>/dev/null || true)
-
-echo "CANDIDATES_LIST=${CANDIDATES[*]:-none}"
-echo "CANDIDATES_COUNT=${#CANDIDATES[@]}"
+echo "SELECTED_DISKS=${SELECTED[*]:-none}"
+echo "SELECTED_COUNT=${#SELECTED[@]}"
+echo "MISSING_DISKS=${MISSING_DISKS[*]:-none}"
 
 RAID_READY="no"
-SELECTED=()
-if [ "$RAID_LEVEL" = "10" ]; then
-    if [ "${#CANDIDATES[@]}" -ge "$min_req_disks" ] && [ $(( ${#CANDIDATES[@]} % 2 )) -eq 0 ]; then
-        for item in "${CANDIDATES[@]}"; do SELECTED+=("${item%%(*}"); done
+if [ "${#MISSING_DISKS[@]}" -gt 0 ]; then
+    echo "RAID_REASON=не найдены блочные устройства: ${MISSING_DISKS[*]}"
+elif [ "$RAID_LEVEL" = "10" ]; then
+    if [ "${#SELECTED[@]}" -ge "$min_req_disks" ] && [ $(( ${#SELECTED[@]} % 2 )) -eq 0 ]; then
         RAID_READY="yes"
     else
-        echo "RAID_REASON=нужно чётное число дисков от $min_req_disks (найдено: ${#CANDIDATES[@]})"
+        echo "RAID_REASON=для RAID 10 нужно чётное число дисков от $min_req_disks (указано: ${#SELECTED[@]})"
     fi
 else
-    if [ "${#CANDIDATES[@]}" -ge "$min_req_disks" ]; then
-        for item in "${CANDIDATES[@]:0:$min_req_disks}"; do SELECTED+=("${item%%(*}"); done
+    if [ "${#SELECTED[@]}" -ge "$min_req_disks" ]; then
         RAID_READY="yes"
     else
-        echo "RAID_REASON=недостаточно дисков для RAID $RAID_LEVEL (нужно от $min_req_disks, найдено: ${#CANDIDATES[@]})"
+        echo "RAID_REASON=недостаточно дисков для RAID $RAID_LEVEL (нужно от $min_req_disks, указано: ${#SELECTED[@]})"
     fi
 fi
 
 if [ "$RAID_READY" = "yes" ]; then
-    echo "SELECTED_DISKS=${SELECTED[*]}"
     for sdev in "${SELECTED[@]}"; do
         for part in /dev/${sdev##*/}* ; do
             [ -b "$part" ] && [ "$part" != "$sdev" ] && umount -f "$part" 2>/dev/null || true
@@ -1003,13 +1025,11 @@ fi
 mountpoint -q "$RAID_MOUNT" && echo "RAID_OK=yes" || echo "RAID_OK=no"
 REMOTE_EOF
 )"
-            local c_list c_cnt s_disks r_reason
-            c_list="$(printf '%s\n' "$raid_diag" | awk -F= '/^CANDIDATES_LIST=/{print $2}')"
-            c_cnt="$(printf '%s\n' "$raid_diag" | awk -F= '/^CANDIDATES_COUNT=/{print $2}')"
+            local s_disks s_cnt r_reason
             s_disks="$(printf '%s\n' "$raid_diag" | awk -F= '/^SELECTED_DISKS=/{print $2}')"
+            s_cnt="$(printf '%s\n' "$raid_diag" | awk -F= '/^SELECTED_COUNT=/{print $2}')"
             r_reason="$(printf '%s\n' "$raid_diag" | awk -F= '/^RAID_REASON=/{print $2}')"
-            info_line "RAID проверка (уровень $RAID_LEVEL, мин. дисков: $min_req_disks, ФС: $RAID_FS): кандидаты=[${c_list:-none}] (кол-во: ${c_cnt:-0})"
-            [ -n "${s_disks:-}" ] && info_line "Выбранные диски для $RAID_DEV: $s_disks"
+            info_line "RAID настройка (уровень $RAID_LEVEL, ФС: $RAID_FS): диски=[${s_disks:-none}] (кол-во: ${s_cnt:-0})"
             if [[ "$raid_diag" == *"RAID_OK=yes"* ]]; then
                 hqsrv_raid="yes"
             else
