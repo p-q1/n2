@@ -485,7 +485,7 @@ mod2_run() {
             xfs)   apt-get $APT_OPTS install -y xfsprogs >/dev/null 2>&1 || true ;;
             btrfs) apt-get $APT_OPTS install -y btrfsprogs >/dev/null 2>&1 || true ;;
         esac
-        modprobe raid0 raid1 raid456 raid10 2>/dev/null || true
+        modprobe md_mod raid0 raid1 raid456 raid10 linear multipath 2>/dev/null || true
 
         for d in "${RAID_DISKS[@]}"; do
             if [ ! -b "$d" ]; then
@@ -508,11 +508,20 @@ mod2_run() {
         wipefs --all --force "${RAID_DISKS[@]}" 2>/dev/null || true
 
         local create_err create_rc
-        create_err="$(mdadm --create "$RAID_DEV" --level="$RAID_LEVEL" --raid-devices="${#RAID_DISKS[@]}" "${RAID_DISKS[@]}" --run --yes 2>&1)"
+        create_err="$(printf 'y\n' | mdadm --create "$RAID_DEV" --level="$RAID_LEVEL" --raid-devices="${#RAID_DISKS[@]}" "${RAID_DISKS[@]}" --force 2>&1)"
         create_rc=$?
         if [ "$create_rc" -ne 0 ] || [ ! -b "$RAID_DEV" ]; then
-            warn "Ошибка mdadm --create (код $create_rc): $(printf '%s\n' "$create_err" | tail -n 1)"
-            summary_block "ЛОКАЛЬНЫЙ RAID НА HQ-SRV" "mdadm --create завершился с ошибкой" "raid - no ($RAID_LEVEL/$RAID_FS)"
+            create_err="$(mdadm --create "$RAID_DEV" --level="$RAID_LEVEL" --raid-devices="${#RAID_DISKS[@]}" "${RAID_DISKS[@]}" --force --yes 2>&1)"
+            create_rc=$?
+        fi
+        if [ "$create_rc" -ne 0 ] || [ ! -b "$RAID_DEV" ]; then
+            warn "Ошибка mdadm --create (код $create_rc):"
+            while IFS= read -r eline; do
+                [ -n "$eline" ] && info_line "$eline"
+            done <<EOF
+$(printf '%s\n' "$create_err" | tail -n 6)
+EOF
+            summary_block "ЛОКАЛЬНЫЙ RAID НА HQ-SRV" "mdadm --create завершился с ошибкой (код $create_rc)" "raid - no ($RAID_LEVEL/$RAID_FS)"
             return 1
         fi
 
