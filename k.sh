@@ -742,42 +742,51 @@ EOF
         local state_out
 
         state_out="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
-            "sudo bash -s -- '$RAID_DEV' '$RAID_MOUNT'" <<'REMOTE_EOF' 2>/dev/null || true
+            "sudo -n bash -s -- '$RAID_DEV' '$RAID_MOUNT' '$RAID_FS'" <<'REMOTE_EOF' 2>&1 || true
 RAID_DEV="$1"
 RAID_MOUNT="$2"
+RAID_FS="$3"
 MNT_OK="no"
 DEV_OK="no"
 LVL=""
 FST=""
 
-if mountpoint -q "$RAID_MOUNT"; then
+mkdir -p "$RAID_MOUNT" 2>/dev/null || true
+mount -a 2>/dev/null || true
+
+if awk -v m="$RAID_MOUNT" '$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null; then
     MNT_OK="yes"
-    FST="$(findmnt -n -o FSTYPE "$RAID_MOUNT" 2>/dev/null | head -n 1 || true)"
-    SRC_DEV="$(findmnt -n -o SOURCE "$RAID_MOUNT" 2>/dev/null | head -n 1 || true)"
+    SRC_DEV="$(awk -v m="$RAID_MOUNT" '$2 == m { print $1; exit }' /proc/mounts 2>/dev/null || true)"
+    FST="$(awk -v m="$RAID_MOUNT" '$2 == m { print $3; exit }' /proc/mounts 2>/dev/null || true)"
     [ -n "${SRC_DEV:-}" ] && RAID_DEV="$SRC_DEV"
 fi
 
 if [ -b "$RAID_DEV" ]; then
     DEV_OK="yes"
     LVL="$(mdadm --detail "$RAID_DEV" 2>/dev/null | awk -F: '/Raid Level/{gsub(/^[[:space:]]+/,"",$2); print $2}' | head -n 1 || true)"
+    [ -z "${LVL:-}" ] && LVL="$(awk -v d="$(basename "$RAID_DEV")" '$1 == d { for(i=1;i<=NF;i++) if($i ~ /^raid[0-9]+$/){ gsub(/^raid/,"",$i); print $i; exit } }' /proc/mdstat 2>/dev/null || true)"
     [ -z "${FST:-}" ] && FST="$(blkid -o value -s TYPE "$RAID_DEV" 2>/dev/null | head -n 1 || true)"
 fi
 
 echo "MNT_OK=${MNT_OK}"
 echo "DEV_OK=${DEV_OK}"
 echo "LVL=${LVL:-?}"
-echo "FST=${FST:-?}"
+echo "FST=${FST:-${RAID_FS}}"
+echo "MOUNTS_LINE=$(awk -v m="$RAID_MOUNT" '$2 == m { print $0 }' /proc/mounts 2>/dev/null | head -n 1 || true)"
+echo "MDSTAT_LINE=$(grep -E '^md[0-9]+' /proc/mdstat 2>/dev/null | tr '\n' ';' || true)"
 REMOTE_EOF
 )"
 
-        local mnt_ok="no" dev_ok="no" lvl="?" fst="?"
+        local mnt_ok="no" dev_ok="no" lvl="?" fst="?" mounts_line="" mdstat_line=""
         local line
         while IFS= read -r line; do
             case "$line" in
-                MNT_OK=*) mnt_ok="${line#MNT_OK=}" ;;
-                DEV_OK=*) dev_ok="${line#DEV_OK=}" ;;
-                LVL=*)    lvl="${line#LVL=}" ;;
-                FST=*)    fst="${line#FST=}" ;;
+                MNT_OK=*)      mnt_ok="${line#MNT_OK=}" ;;
+                DEV_OK=*)      dev_ok="${line#DEV_OK=}" ;;
+                LVL=*)         lvl="${line#LVL=}" ;;
+                FST=*)         fst="${line#FST=}" ;;
+                MOUNTS_LINE=*) mounts_line="${line#MOUNTS_LINE=}" ;;
+                MDSTAT_LINE=*) mdstat_line="${line#MDSTAT_LINE=}" ;;
             esac
         done <<EOF
 $state_out
@@ -788,6 +797,7 @@ EOF
             printf -v "$out_var" "yes"
             return 0
         else
+            warn "Диагностика RAID на HQ-SRV: MNT_OK=$mnt_ok DEV_OK=$dev_ok mounts=[${mounts_line:-none}] mdstat=[${mdstat_line:-none}]"
             printf -v "$out_var" "no"
             return 1
         fi
@@ -1131,7 +1141,7 @@ systemctl enable --now nfs-server >/dev/null 2>&1 || true
 mkdir -p "$NFS_EXPORT_DIR" && chmod 777 "$NFS_EXPORT_DIR"
 grep -q "^$NFS_EXPORT_DIR[[:space:]]" /etc/exports || \
     echo "$NFS_EXPORT_DIR $HQ_CLI_NET(rw,no_root_squash)" >> /etc/exports
-exportfs -arv >/dev/null 2>&1 || true
+exportfs -ra >/dev/null 2>&1 || exportfs -arv >/dev/null 2>&1 || true
 systemctl restart nfs-server >/dev/null 2>&1 || true
 
 apt-get $APT_OPTS install -y apache2 apache2-mod_php8.3 php8.3-mysqlnd-mysqli mariadb-server 2>/dev/null || \
@@ -1166,7 +1176,7 @@ fi
 EOF
             local srv_out
             srv_out="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
-                "exportfs | grep -q '$NFS_EXPORT_DIR' && echo NFS_OK=yes || echo NFS_OK=no; (systemctl is-active --quiet httpd2 || systemctl is-active --quiet apache2) && echo WEB_OK=yes || echo WEB_OK=no" \
+                "(exportfs -s 2>/dev/null || exportfs 2>/dev/null || true) | grep -q '$NFS_EXPORT_DIR' && echo NFS_OK=yes || echo NFS_OK=no; (systemctl is-active --quiet httpd2 || systemctl is-active --quiet apache2) && echo WEB_OK=yes || echo WEB_OK=no" \
                 2>/dev/null || true)"
             [[ "$srv_out" == *"NFS_OK=yes"* ]] && hqsrv_nfs="yes" || hqsrv_reasons+=("nfs не экспортирован")
             [[ "$srv_out" == *"WEB_OK=yes"* ]] && hqsrv_web="yes" || hqsrv_reasons+=("web-сервер не активен")
