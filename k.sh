@@ -1,6 +1,4 @@
 #!/bin/bash
-# Модуль 2 — Демо 2027 (ALT Linux, Задания 1-11)
-# Запуск: source /путь/к/скрипту.sh
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     echo "Ошибка: запускайте скрипт через source, например: source $0"
@@ -285,6 +283,9 @@ mod2_run() {
             \mv -f "$tmp3" "$hist_file"
             rm -f "$tmp1" "$tmp2" 2>/dev/null || true
         fi
+
+        history -c 2>/dev/null || true
+        history -r "$hist_file" 2>/dev/null || true
     }
 
     detect_role() {
@@ -577,7 +578,7 @@ EOF
     ssh_key_only() {
         local port="$1" target="$2"
         shift 2
-        ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -o ConnectTimeout=5 -p "$port" "$target" "$@"
     }
 
@@ -749,7 +750,7 @@ EOF
                 return 0
             fi
 
-            sshpass -p "$SSH_PASS" ssh -n -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o NumberOfPasswordPrompts=1 -o ConnectTimeout=5 -o PreferredAuthentications=password \
                 -o PubkeyAuthentication=no -p "$p" "${u}@${h}" "$repair_cmd" >/dev/null 2>&1 || true
 
@@ -823,7 +824,6 @@ EOF
         ensure_remote_user_and_key "$USER_BR_RTR" "$IP_BR_RTR" "$SSH_PORT_BR_RTR" "$pub_key" "$ans_pub" || true
         ensure_remote_user_and_key "$USER_BR_FW" "$IP_BR_FW" "$SSH_PORT_BR_FW" "$pub_key" "$ans_pub" || true
 
-        # 1. Локальная настройка BR-SRV (Samba DC, Docker, chrony)
         log "ПОДКЛЮЧЕНИЕ BR-SRV (LOCAL)"
         local samba_ok="no" docker_ok="no" chrony_br_ok="no" br_reasons=() samba_reason=""
 
@@ -909,7 +909,6 @@ EOF
         [ "${#br_reasons[@]}" -gt 0 ] && br_reason_str="$(printf '%s; ' "${br_reasons[@]}")" && br_reason_str="${br_reason_str%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV (LOCAL)" "$br_reason_str" "samba - $samba_ok" "docker - $docker_ok" "chrony - $chrony_br_ok"
 
-        # 2. BR-SRV -> ISP
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> ISP"
         local isp_ping="no" isp_chrony="no" isp_ipt="no" isp_nginx="no" isp_reasons=()
         ping -c 1 -W 2 "$IP_ISP_EXT" >/dev/null 2>&1 && isp_ping="yes" || isp_reasons+=("нет ping до $IP_ISP_EXT")
@@ -999,7 +998,6 @@ REMOTE_ISP_EOF
         [ "${#isp_reasons[@]}" -gt 0 ] && isp_r="$(printf '%s; ' "${isp_reasons[@]}")" && isp_r="${isp_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> ISP" "$isp_r" "chrony - $isp_chrony" "nginx - $isp_nginx" "ping - $isp_ping" "iptables - $isp_ipt"
 
-        # 3. BR-SRV -> HQ-RTR
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-RTR"
         local hqrtr_ping="no" hqrtr_chrony="no" hqrtr_dnat="no" hqrtr_reasons=()
         ping -c 1 -W 2 "$IP_HQ_RTR" >/dev/null 2>&1 && hqrtr_ping="yes" || hqrtr_reasons+=("нет ping до $IP_HQ_RTR")
@@ -1049,7 +1047,6 @@ EOF
         [ "${#hqrtr_reasons[@]}" -gt 0 ] && hqrtr_r="$(printf '%s; ' "${hqrtr_reasons[@]}")" && hqrtr_r="${hqrtr_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-RTR" "$hqrtr_r" "chrony - $hqrtr_chrony" "ping - $hqrtr_ping" "dnat - $hqrtr_dnat"
 
-        # 4. BR-SRV -> BR-RTR
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> BR-RTR"
         local brrtr_ping="no" brrtr_chrony="no" brrtr_dnat="no" brrtr_reasons=()
         ping -c 1 -W 2 "$IP_BR_RTR" >/dev/null 2>&1 && brrtr_ping="yes" || brrtr_reasons+=("нет ping до $IP_BR_RTR")
@@ -1099,7 +1096,6 @@ EOF
         [ "${#brrtr_reasons[@]}" -gt 0 ] && brrtr_r="$(printf '%s; ' "${brrtr_reasons[@]}")" && brrtr_r="${brrtr_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> BR-RTR" "$brrtr_r" "chrony - $brrtr_chrony" "ping - $brrtr_ping" "dnat - $brrtr_dnat"
 
-        # 5. BR-SRV -> HQ-SRV
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV"
         local hqsrv_ping="no" hqsrv_nfs="no" hqsrv_web="no" hqsrv_chrony="no" hqsrv_reasons=()
         ping -c 1 -W 2 "$IP_HQ_SRV" >/dev/null 2>&1 && hqsrv_ping="yes" || hqsrv_reasons+=("нет ping до $IP_HQ_SRV")
@@ -1284,7 +1280,6 @@ REMOTE_WEB_SRV
         [ "${#hqsrv_reasons[@]}" -gt 0 ] && hqsrv_r="$(printf '%s; ' "${hqsrv_reasons[@]}")" && hqsrv_r="${hqsrv_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV" "$hqsrv_r" "nfs - $hqsrv_nfs" "web - $hqsrv_web" "chrony - $hqsrv_chrony" "ping - $hqsrv_ping"
 
-        # 6. BR-SRV -> HQ-CLI
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-CLI"
         local cli_ping="no" cli_ad="no" cli_nfs="no" cli_browser="no" cli_chrony="no" cli_reasons=()
 
@@ -1560,7 +1555,6 @@ REMOTE_CLI_EOF
         [ "${#cli_reasons[@]}" -gt 0 ] && cli_r="$(printf '%s; ' "${cli_reasons[@]}")" && cli_r="${cli_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-CLI" "$cli_r" "domain - $cli_ad" "nfs - $cli_nfs" "browser - $cli_browser" "chrony - $cli_chrony" "ping - $cli_ping"
 
-        # 7. Ansible на BR-SRV
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> ANSIBLE (/etc/ansible)"
         apt-get $APT_OPTS install -y ansible >/dev/null 2>&1 || true
         mkdir -p /etc/ansible
@@ -1590,14 +1584,13 @@ ansible_python_interpreter=/usr/bin/python3
 ansible_ssh_private_key_file=/root/.ssh/ansible
 EOF
         local ans_ok="no" ans_reason=""
-        if (cd /etc/ansible && ansible all -m ping < /dev/null); then
+        if (cd /etc/ansible && ansible all -m ping); then
             ans_ok="yes"
         else
             ans_reason="один или несколько узлов недоступны по SSH/sudo (см. вывод ansible выше)"
         fi
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> ANSIBLE" "$ans_reason" "inventory - yes" "ping - $ans_ok"
 
-        # 8. Финальная очистка и наполнение истории команд
         save_history_clean "br-srv"
         log "Готово (без принудительной перезагрузки)."
     }
@@ -1618,12 +1611,6 @@ EOF
         save_history_clean "node"
         log "Базовая подготовка узла завершена. Ожидайте запуск скрипта на BR-SRV."
     fi
-
-    local fd
-    for fd in $(seq 3 128); do
-        eval "exec ${fd}>&-" 2>/dev/null || true
-    done
-    return 0
 }
 
 mod2_run
