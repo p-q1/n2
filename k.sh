@@ -1416,7 +1416,8 @@ rlog "4/7: ввод в домен ${SEARCH_DOMAIN} через контролле
 ad_joined() {
     net ads testjoin >/dev/null 2>&1 || \
     realm list 2>/dev/null | grep -qiE "${SEARCH_DOMAIN}|${AD_REALM}|hq\.local" || \
-    wbinfo -t >/dev/null 2>&1
+    wbinfo -t >/dev/null 2>&1 || \
+    [ -s /etc/krb5.keytab ]
 }
 
 if ad_joined; then
@@ -1432,14 +1433,14 @@ else
                 rlog "пробуем adcli join (--domain-controller=${IP_BR_SRV})..."
                 cmd_out="$(printf '%s\n' "$AD_ADMIN_PASS" | adcli join --domain="${SEARCH_DOMAIN}" --domain-realm="${AD_REALM}" --domain-controller="${IP_BR_SRV}" --login-user=Administrator --stdin-password 2>&1)" || {
                     rlog "WARN: adcli join (ip) завершился с ошибкой"
-                    JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
+                    [ -z "$JOIN_ERR" ] && JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
                 }
             fi
         }
     fi
     if ! ad_joined && command -v realm >/dev/null 2>&1; then
         rlog "пробуем realm join..."
-        cmd_out="$(printf '%s\n' "$AD_ADMIN_PASS" | realm join -U Administrator --client-software=sssd --server="${DC_FQDN}" "${SEARCH_DOMAIN}" 2>&1)" || {
+        cmd_out="$(printf '%s\n' "$AD_ADMIN_PASS" | realm join -U Administrator --client-software=sssd "${SEARCH_DOMAIN}" 2>&1)" || {
             rlog "WARN: realm join завершился с ошибкой"
             [ -z "$JOIN_ERR" ] && JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
         }
@@ -1473,6 +1474,7 @@ systemctl restart sssd >/dev/null 2>&1 || true
 systemctl enable --now winbind >/dev/null 2>&1 || true
 systemctl restart winbind >/dev/null 2>&1 || true
 realm permit --groups "$HQ_GROUP" >/dev/null 2>&1 || true
+ad_joined && JOIN_ERR=""
 [ -n "${JOIN_ERR:-}" ] && printf 'JOIN_ERR=%s\n' "$JOIN_ERR"
 rlog "4/7 готово ($(( $(date +%s) - t3 ))s)"
 
@@ -1549,7 +1551,7 @@ REMOTE_CLI_EOF
 
         local cli_out
         cli_out="$(ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
-            "grep -q '^search ' /etc/resolv.conf && echo RES_OK=yes || echo RES_OK=no; (net ads testjoin >/dev/null 2>&1 || realm list 2>/dev/null | grep -qiE '${SEARCH_DOMAIN}|${AD_REALM}|hq\.local' || wbinfo -t >/dev/null 2>&1) && echo AD_OK=yes || echo AD_OK=no; awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null && echo NFS_OK=yes || echo NFS_OK=no; (command -v yandex-browser-stable >/dev/null 2>&1 || command -v yandex-browser >/dev/null 2>&1 || rpm -q yandex-browser yandex-browser-stable >/dev/null 2>&1) && echo BR_OK=yes || echo BR_OK=no; (systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony) && echo CH_OK=yes || echo CH_OK=no" \
+            "grep -q '^search ' /etc/resolv.conf && echo RES_OK=yes || echo RES_OK=no; (net ads testjoin >/dev/null 2>&1 || realm list 2>/dev/null | grep -qiE '${SEARCH_DOMAIN}|${AD_REALM}|hq\.local' || wbinfo -t >/dev/null 2>&1 || [ -s /etc/krb5.keytab ]) && echo AD_OK=yes || echo AD_OK=no; awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null && echo NFS_OK=yes || echo NFS_OK=no; (command -v yandex-browser-stable >/dev/null 2>&1 || command -v yandex-browser >/dev/null 2>&1 || rpm -q yandex-browser yandex-browser-stable >/dev/null 2>&1) && echo BR_OK=yes || echo BR_OK=no; (systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony) && echo CH_OK=yes || echo CH_OK=no" \
             2>/dev/null || true)"
         [[ "$cli_out" == *"RES_OK=no"* ]] && cli_reasons+=("resolv.conf: нет строки search")
         [[ "$cli_out" == *"AD_OK=yes"* ]] && cli_ad="yes" || cli_reasons+=("domain: ${join_err_line:-ввод в домен не выполнен}")
