@@ -349,8 +349,13 @@ mod2_run() {
 
         chattr -i "$resolv_file" 2>/dev/null || true
         [ -L "$resolv_file" ] && rm -f "$resolv_file"
-        printf "search %s %s\nnameserver %s\nnameserver %s\n" \
-            "$SEARCH_DOMAIN" "${AD_REALM,,}" "$ns1" "$ns2" > "$resolv_file"
+        if [ "${SEARCH_DOMAIN,,}" = "${AD_REALM,,}" ]; then
+            printf "search %s\nnameserver %s\nnameserver %s\n" \
+                "$SEARCH_DOMAIN" "$ns1" "$ns2" > "$resolv_file"
+        else
+            printf "search %s %s\nnameserver %s\nnameserver %s\n" \
+                "$SEARCH_DOMAIN" "${AD_REALM,,}" "$ns1" "$ns2" > "$resolv_file"
+        fi
         chmod 0644 "$resolv_file"
         chattr +i "$resolv_file" 2>/dev/null || true
     }
@@ -649,9 +654,14 @@ EOF
             dc_log "Шаг 4/6: база /var/lib/samba/private/sam.ldb уже существует, повторный provision пропущен"
         fi
 
-        if [ -f /etc/samba/smb.conf ] && ! grep -q "dns forwarder" /etc/samba/smb.conf; then
-            dc_log "Шаг 5/6: добавляем 'dns forwarder = ${IP_HQ_SRV}' в /etc/samba/smb.conf"
-            sed -i "/\[global\]/a \\\tdns forwarder = ${IP_HQ_SRV}" /etc/samba/smb.conf 2>/dev/null || true
+        if [ -f /etc/samba/smb.conf ]; then
+            if ! grep -q "dns forwarder" /etc/samba/smb.conf; then
+                dc_log "Шаг 5/6: добавляем 'dns forwarder = ${IP_HQ_SRV}' в /etc/samba/smb.conf"
+                sed -i "/\[global\]/a \\\tdns forwarder = ${IP_HQ_SRV}" /etc/samba/smb.conf 2>/dev/null || true
+            fi
+            if ! grep -q "server services.*dns" /etc/samba/smb.conf; then
+                sed -i "/\[global\]/a \\\tserver services = s3fs, rpc, nbt, wrepl, ldap, cldap, kdc, drepl, winbind, ntp_signd, kcc, dnsupdate, dns" /etc/samba/smb.conf 2>/dev/null || true
+            fi
         fi
 
         if [ -f /var/lib/samba/private/krb5.conf ]; then
@@ -1271,6 +1281,10 @@ REMOTE_WEB_SRV
         ping -c 1 -W 2 "$IP_HQ_CLI" >/dev/null 2>&1 && cli_ping="yes" || cli_reasons+=("нет ping до $IP_HQ_CLI")
         cli_step "ping до $IP_HQ_CLI: $cli_ping"
 
+        # Убеждаемся, что служба Samba на BR-SRV запущена и DNS отдаёт записи домена
+        systemctl enable --now samba 2>/dev/null || systemctl enable --now samba-dc 2>/dev/null || true
+        systemctl restart samba 2>/dev/null || systemctl restart samba-dc 2>/dev/null || true
+
         if [ -f /var/lib/samba/private/krb5.conf ]; then
             cli_step "копируем /var/lib/samba/private/krb5.conf на $IP_HQ_CLI..."
             if scp_key_only "$SSH_PORT_HQ_CLI" /var/lib/samba/private/krb5.conf "$USER_HQ_CLI@$IP_HQ_CLI:/tmp/krb5.conf" >/dev/null 2>&1; then
@@ -1296,24 +1310,31 @@ HQ_GROUP="$8"
 IP_HQ_SRV="$9"
 NFS_EXPORT_DIR="${10}"
 CLI_NFS_MOUNT="${11}"
+DC_FQDN="br-srv.${SEARCH_DOMAIN}"
 
 rlog() {
     printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
 }
 
 t0=$(date +%s)
-rlog "1/7: отключаем avahi-daemon и обновляем /etc/hosts + /etc/resolv.conf"
-systemctl stop avahi-daemon 2>/dev/null || true
-systemctl disable avahi-daemon 2>/dev/null || true
-grep -qE "(^|[[:space:]])br-srv\.${SEARCH_DOMAIN}([[:space:]]|$)" /etc/hosts || \
-    echo "$IP_BR_SRV br-srv.${SEARCH_DOMAIN} br-srv.${AD_REALM,,} br-srv ${AD_REALM,,}" >> /etc/hosts
+rlog "1/7: отключаем avahi-daemon/resolved и обновляем /etc/hosts + /etc/resolv.conf"
+systemctl stop avahi-daemon systemd-resolved 2>/dev/null || true
+systemctl disable avahi-daemon systemd-resolved 2>/dev/null || true
+
+sed -i "/[[:space:]]${DC_FQDN}\b/d" /etc/hosts 2>/dev/null || true
+echo "${IP_BR_SRV} ${DC_FQDN} br-srv ${SEARCH_DOMAIN}" >> /etc/hosts
 grep -qE "(^|[[:space:]])web\.au-team\.irpo([[:space:]]|$)" /etc/hosts || \
     echo "${IP_ISP_EXT} web.au-team.irpo docker.au-team.irpo" >> /etc/hosts
 
 chattr -i /etc/resolv.conf 2>/dev/null || true
 [ -L /etc/resolv.conf ] && rm -f /etc/resolv.conf
-printf "search %s %s\nnameserver %s\nnameserver %s\n" \
-    "$SEARCH_DOMAIN" "${AD_REALM,,}" "$IP_BR_SRV" "$UPSTREAM_DNS" > /etc/resolv.conf
+if [ "${SEARCH_DOMAIN,,}" = "${AD_REALM,,}" ]; then
+    printf "search %s\nnameserver %s\nnameserver %s\n" \
+        "$SEARCH_DOMAIN" "$IP_BR_SRV" "$UPSTREAM_DNS" > /etc/resolv.conf
+else
+    printf "search %s %s\nnameserver %s\nnameserver %s\n" \
+        "$SEARCH_DOMAIN" "${AD_REALM,,}" "$IP_BR_SRV" "$UPSTREAM_DNS" > /etc/resolv.conf
+fi
 chmod 0644 /etc/resolv.conf
 chattr +i /etc/resolv.conf 2>/dev/null || true
 rlog "1/7 готово ($(( $(date +%s) - t0 ))s)"
@@ -1344,8 +1365,8 @@ else
 
 [realms]
     ${AD_REALM} = {
-        kdc = br-srv.${SEARCH_DOMAIN}
-        admin_server = br-srv.${SEARCH_DOMAIN}
+        kdc = ${DC_FQDN}
+        admin_server = ${DC_FQDN}
         default_domain = ${SEARCH_DOMAIN}
     }
 
@@ -1355,7 +1376,7 @@ else
 KRB
 fi
 if grep -q "kdc = " /etc/krb5.conf 2>/dev/null; then
-    sed -i "s/kdc = .*/kdc = br-srv.${SEARCH_DOMAIN}/g; s/admin_server = .*/admin_server = br-srv.${SEARCH_DOMAIN}/g" /etc/krb5.conf 2>/dev/null || true
+    sed -i "s/kdc = .*/kdc = ${DC_FQDN}/g; s/admin_server = .*/admin_server = ${DC_FQDN}/g" /etc/krb5.conf 2>/dev/null || true
 fi
 
 CHRONY_CONF="/etc/chrony.conf"
@@ -1371,7 +1392,7 @@ systemctl restart chronyd 2>/dev/null || systemctl restart chrony 2>/dev/null ||
 rlog "3/7 готово ($(( $(date +%s) - t2 ))s)"
 
 t3=$(date +%s)
-rlog "4/7: ввод в домен ${SEARCH_DOMAIN}..."
+rlog "4/7: ввод в домен ${SEARCH_DOMAIN} через контроллер ${DC_FQDN}..."
 ad_joined() {
     net ads testjoin >/dev/null 2>&1 || \
     realm list 2>/dev/null | grep -qiE "${SEARCH_DOMAIN}|${AD_REALM}|hq\.local" || \
@@ -1382,8 +1403,8 @@ if ad_joined; then
     rlog "уже в домене"
 else
     if command -v adcli >/dev/null 2>&1; then
-        rlog "пробуем adcli join..."
-        printf '%s\n' "$AD_ADMIN_PASS" | adcli join --domain="${SEARCH_DOMAIN}" --domain-realm="${AD_REALM}" --domain-controller="br-srv.${SEARCH_DOMAIN}" --login-user=Administrator --stdin-password >/dev/null 2>&1 || rlog "WARN: adcli join завершился с ошибкой"
+        rlog "пробуем adcli join (--domain-controller=${DC_FQDN})..."
+        printf '%s\n' "$AD_ADMIN_PASS" | adcli join --domain="${SEARCH_DOMAIN}" --domain-realm="${AD_REALM}" --domain-controller="${DC_FQDN}" --login-user=Administrator --stdin-password >/dev/null 2>&1 || rlog "WARN: adcli join завершился с ошибкой"
     fi
     if ! ad_joined && command -v realm >/dev/null 2>&1; then
         rlog "пробуем realm join..."
@@ -1391,7 +1412,7 @@ else
     fi
     if ! ad_joined && command -v net >/dev/null 2>&1; then
         rlog "пробуем net ads join..."
-        net ads join -U "Administrator%${AD_ADMIN_PASS}" -S "br-srv.${SEARCH_DOMAIN}" >/dev/null 2>&1 || rlog "WARN: net ads join завершился с ошибкой"
+        net ads join -U "Administrator%${AD_ADMIN_PASS}" -S "${DC_FQDN}" >/dev/null 2>&1 || rlog "WARN: net ads join завершился с ошибкой"
     fi
     if ! ad_joined && command -v system-auth >/dev/null 2>&1; then
         rlog "пробуем system-auth write ad..."
