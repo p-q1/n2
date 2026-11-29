@@ -605,15 +605,28 @@ EOF
         return 1
     }
 
-    ensure_samba_dns_records() {
+    ensure_samba_dns_and_listen() {
         local dc_fqdn="br-srv.${SEARCH_DOMAIN}"
         local zone="${SEARCH_DOMAIN}"
-        command -v samba-tool >/dev/null 2>&1 || return 0
 
-        samba-tool dns add 127.0.0.1 "$zone" "@" SRV "${dc_fqdn} 389 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
-        samba-tool dns add 127.0.0.1 "_ldap._tcp.${zone}" "@" SRV "${dc_fqdn} 389 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
-        samba-tool dns add 127.0.0.1 "_kerberos._tcp.${zone}" "@" SRV "${dc_fqdn} 88 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
-        samba-tool dns add 127.0.0.1 "$zone" "br-srv" A "$IP_BR_SRV" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+        if [ -f /etc/samba/smb.conf ]; then
+            if ! grep -q "bind interfaces only" /etc/samba/smb.conf; then
+                sed -i "/\[global\]/a \\\tbind interfaces only = yes\n\tinterfaces = lo ${IP_BR_SRV}" /etc/samba/smb.conf 2>/dev/null || true
+            fi
+            if ! grep -q "dns forwarder" /etc/samba/smb.conf; then
+                sed -i "/\[global\]/a \\\tdns forwarder = ${IP_HQ_SRV}" /etc/samba/smb.conf 2>/dev/null || true
+            fi
+            if ! grep -q "server services.*dns" /etc/samba/smb.conf; then
+                sed -i "/\[global\]/a \\\tserver services = s3fs, rpc, nbt, wrepl, ldap, cldap, kdc, drepl, winbind, ntp_signd, kcc, dnsupdate, dns" /etc/samba/smb.conf 2>/dev/null || true
+            fi
+        fi
+
+        if command -v samba-tool >/dev/null 2>&1; then
+            samba-tool dns add 127.0.0.1 "$zone" "@" SRV "${dc_fqdn} 389 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+            samba-tool dns add 127.0.0.1 "_ldap._tcp.${zone}" "@" SRV "${dc_fqdn} 389 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+            samba-tool dns add 127.0.0.1 "_kerberos._tcp.${zone}" "@" SRV "${dc_fqdn} 88 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+            samba-tool dns add 127.0.0.1 "$zone" "br-srv" A "$IP_BR_SRV" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+        fi
     }
 
     configure_samba_dc() {
@@ -665,22 +678,13 @@ EOF
             dc_log "Шаг 4/6: база /var/lib/samba/private/sam.ldb уже существует, повторный provision пропущен"
         fi
 
-        if [ -f /etc/samba/smb.conf ]; then
-            if ! grep -q "dns forwarder" /etc/samba/smb.conf; then
-                dc_log "Шаг 5/6: добавляем 'dns forwarder = ${IP_HQ_SRV}' в /etc/samba/smb.conf"
-                sed -i "/\[global\]/a \\\tdns forwarder = ${IP_HQ_SRV}" /etc/samba/smb.conf 2>/dev/null || true
-            fi
-            if ! grep -q "server services.*dns" /etc/samba/smb.conf; then
-                sed -i "/\[global\]/a \\\tserver services = s3fs, rpc, nbt, wrepl, ldap, cldap, kdc, drepl, winbind, ntp_signd, kcc, dnsupdate, dns" /etc/samba/smb.conf 2>/dev/null || true
-            fi
-        fi
+        dc_log "Шаг 5/6: настраиваем smb.conf, krb5.conf и переключаем /etc/resolv.conf на 127.0.0.1"
+        ensure_samba_dns_and_listen
 
         if [ -f /var/lib/samba/private/krb5.conf ]; then
-            dc_log "Шаг 5/6: копируем /var/lib/samba/private/krb5.conf в /etc/krb5.conf"
             cp -f /var/lib/samba/private/krb5.conf /etc/krb5.conf 2>/dev/null || true
         fi
 
-        dc_log "Шаг 5/6: переключаем /etc/resolv.conf на локальный DNS Samba (127.0.0.1) и резервный ${IP_HQ_SRV}"
         apply_resolv_conf "127.0.0.1" "$IP_HQ_SRV"
 
         dc_log "Шаг 6/6: запуск службы Samba и создание группы '${HQ_GROUP}' + пользователей hquser1..5"
@@ -699,7 +703,7 @@ EOF
             wait_s=$((wait_s + 2))
         done
 
-        ensure_samba_dns_records
+        ensure_samba_dns_and_listen
 
         samba-tool domain passwordsettings set \
             --min-pwd-length=8 --complexity=off \
@@ -1294,10 +1298,10 @@ REMOTE_WEB_SRV
         ping -c 1 -W 2 "$IP_HQ_CLI" >/dev/null 2>&1 && cli_ping="yes" || cli_reasons+=("нет ping до $IP_HQ_CLI")
         cli_step "ping до $IP_HQ_CLI: $cli_ping"
 
+        ensure_samba_dns_and_listen
         systemctl enable --now samba 2>/dev/null || systemctl enable --now samba-dc 2>/dev/null || true
         systemctl restart samba 2>/dev/null || systemctl restart samba-dc 2>/dev/null || true
         sleep 2
-        ensure_samba_dns_records
 
         if [ -f /var/lib/samba/private/krb5.conf ]; then
             cli_step "копируем /var/lib/samba/private/krb5.conf на $IP_HQ_CLI..."
@@ -1422,29 +1426,44 @@ else
     if command -v adcli >/dev/null 2>&1; then
         rlog "пробуем adcli join (--domain-controller=${DC_FQDN})..."
         cmd_out="$(printf '%s\n' "$AD_ADMIN_PASS" | adcli join --domain="${SEARCH_DOMAIN}" --domain-realm="${AD_REALM}" --domain-controller="${DC_FQDN}" --login-user=Administrator --stdin-password 2>&1)" || {
-            rlog "WARN: adcli join завершился с ошибкой"
+            rlog "WARN: adcli join (fqdn) завершился с ошибкой"
             JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
+            if ! ad_joined; then
+                rlog "пробуем adcli join (--domain-controller=${IP_BR_SRV})..."
+                cmd_out="$(printf '%s\n' "$AD_ADMIN_PASS" | adcli join --domain="${SEARCH_DOMAIN}" --domain-realm="${AD_REALM}" --domain-controller="${IP_BR_SRV}" --login-user=Administrator --stdin-password 2>&1)" || {
+                    rlog "WARN: adcli join (ip) завершился с ошибкой"
+                    JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
+                }
+            fi
         }
     fi
     if ! ad_joined && command -v realm >/dev/null 2>&1; then
         rlog "пробуем realm join..."
-        cmd_out="$(printf '%s\n' "$AD_ADMIN_PASS" | realm join -U Administrator --client-software=sssd "${SEARCH_DOMAIN}" 2>&1)" || {
+        cmd_out="$(printf '%s\n' "$AD_ADMIN_PASS" | realm join -U Administrator --client-software=sssd --server="${DC_FQDN}" "${SEARCH_DOMAIN}" 2>&1)" || {
             rlog "WARN: realm join завершился с ошибкой"
-            JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
+            [ -z "$JOIN_ERR" ] && JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
         }
     fi
     if ! ad_joined && command -v net >/dev/null 2>&1; then
         rlog "пробуем net ads join..."
+        mkdir -p /etc/samba
+        cat > /etc/samba/smb.conf <<SMB
+[global]
+   workgroup = ${AD_DOMAIN}
+   realm = ${AD_REALM}
+   security = ads
+   kerberos method = secrets and keytab
+SMB
         cmd_out="$(net ads join -U "Administrator%${AD_ADMIN_PASS}" -S "${DC_FQDN}" 2>&1)" || {
             rlog "WARN: net ads join завершился с ошибкой"
-            JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
+            [ -z "$JOIN_ERR" ] && JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
         }
     fi
     if ! ad_joined && command -v system-auth >/dev/null 2>&1; then
         rlog "пробуем system-auth write ad..."
         cmd_out="$(system-auth write ad "${SEARCH_DOMAIN}" hq-cli "${AD_DOMAIN}" Administrator "${AD_ADMIN_PASS}" 2>&1)" || {
             rlog "WARN: system-auth завершился с ошибкой"
-            JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
+            [ -z "$JOIN_ERR" ] && JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
         }
     fi
 fi
