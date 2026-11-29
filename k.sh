@@ -1069,21 +1069,70 @@ EOF
                 hqsrv_reasons+=("chrony на HQ-SRV сбой")
             fi
 
-            ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo bash -s" <<EOF >/dev/null 2>&1 || true
+            local nfs_setup_out
+            nfs_setup_out="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
+                "sudo bash -s -- '$RAID_MOUNT' '$NFS_EXPORT_DIR' '$HQ_CLI_NET'" <<'REMOTE_NFS_SRV' 2>&1 || true
+RAID_MOUNT="$1"
+NFS_EXPORT_DIR="$2"
+HQ_CLI_NET="$3"
+
 mkdir -p "$RAID_MOUNT" "$NFS_EXPORT_DIR"
 chmod 777 "$NFS_EXPORT_DIR"
-apt-get $APT_OPTS install -y nfs-server rpcbind >/dev/null 2>&1 || true
-modprobe nfs nfsv3 2>/dev/null || true
+
+if ! command -v exportfs >/dev/null 2>&1; then
+    apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 update -y >/dev/null 2>&1 || true
+    apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 install -y nfs-server rpcbind >/dev/null 2>&1 || true
+fi
+
+modprobe nfs nfsv3 nfsd 2>/dev/null || true
 control rpcbind server 2>/dev/null || true
 systemctl enable --now rpcbind >/dev/null 2>&1 || true
 systemctl restart rpcbind >/dev/null 2>&1 || true
-systemctl enable --now nfs-server >/dev/null 2>&1 || true
-grep -q "^$NFS_EXPORT_DIR[[:space:]]" /etc/exports 2>/dev/null || \
-    echo "$NFS_EXPORT_DIR $HQ_CLI_NET(rw,no_root_squash,sync,no_subtree_check)" >> /etc/exports
-exportfs -ra >/dev/null 2>&1 || exportfs -arv >/dev/null 2>&1 || true
-systemctl restart nfs-server >/dev/null 2>&1 || true
-exportfs -ra >/dev/null 2>&1 || true
 
+[ -f /etc/exports ] || touch /etc/exports
+grep -q "^${NFS_EXPORT_DIR}[[:space:]]" /etc/exports 2>/dev/null || \
+    echo "${NFS_EXPORT_DIR} ${HQ_CLI_NET}(rw,no_root_squash,sync,no_subtree_check)" >> /etc/exports
+
+systemctl enable --now nfs-server >/dev/null 2>&1 || systemctl enable --now nfsd >/dev/null 2>&1 || true
+systemctl restart nfs-server >/dev/null 2>&1 || systemctl restart nfsd >/dev/null 2>&1 || true
+EXP_ERR="$(exportfs -ra 2>&1)"
+EXP_RC=$?
+
+SVC_OK="no"
+if systemctl is-active --quiet nfs-server 2>/dev/null || systemctl is-active --quiet nfsd 2>/dev/null || grep -q 'nfsd' /proc/filesystems 2>/dev/null; then
+    SVC_OK="yes"
+fi
+
+EXP_LIST="$(exportfs -s 2>/dev/null || exportfs 2>/dev/null || true)"
+HAS_EXP="no"
+echo "$EXP_LIST" | grep -q "$NFS_EXPORT_DIR" && HAS_EXP="yes"
+
+echo "EXP_RC=${EXP_RC}"
+echo "SVC_OK=${SVC_OK}"
+echo "HAS_EXP=${HAS_EXP}"
+echo "EXP_ERR=$(printf '%s' "$EXP_ERR" | tr '\n' ' ')"
+REMOTE_NFS_SRV
+)"
+
+            local exp_rc="1" svc_ok="no" has_exp="no" exp_err=""
+            while IFS= read -r nline; do
+                case "$nline" in
+                    EXP_RC=*)  exp_rc="${nline#EXP_RC=}" ;;
+                    SVC_OK=*)  svc_ok="${nline#SVC_OK=}" ;;
+                    HAS_EXP=*) has_exp="${nline#HAS_EXP=}" ;;
+                    EXP_ERR=*) exp_err="${nline#EXP_ERR=}" ;;
+                esac
+            done <<EOF
+$nfs_setup_out
+EOF
+
+            if [ "$svc_ok" = "yes" ] && [ "$has_exp" = "yes" ]; then
+                hqsrv_nfs="yes"
+            else
+                hqsrv_reasons+=("nfs: svc=$svc_ok exp=$has_exp rc=$exp_rc ${exp_err:-проверьте rpcbind/nfs-server на HQ-SRV}")
+            fi
+
+            ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" "sudo bash -s" <<EOF >/dev/null 2>&1 || true
 apt-get $APT_OPTS install -y apache2 apache2-mod_php8.3 php8.3-mysqlnd-mysqli mariadb-server 2>/dev/null || \
     apt-get $APT_OPTS install -y httpd2 mariadb-server php8.2 php8.2-mysql 2>/dev/null || true
 systemctl enable --now mariadb >/dev/null 2>&1 || true
@@ -1114,12 +1163,11 @@ if [ -d /tmp/web_src ]; then
     systemctl restart httpd2 >/dev/null 2>&1 || systemctl restart apache2 >/dev/null 2>&1 || true
 fi
 EOF
-            local srv_out
-            srv_out="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
-                "((exportfs -s 2>/dev/null || exportfs 2>/dev/null || true) | grep -q '$NFS_EXPORT_DIR' && (systemctl is-active --quiet nfs-server 2>/dev/null || systemctl is-active --quiet nfsd 2>/dev/null)) && echo NFS_OK=yes || echo NFS_OK=no; (systemctl is-active --quiet httpd2 || systemctl is-active --quiet apache2) && echo WEB_OK=yes || echo WEB_OK=no" \
+            local web_out
+            web_out="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
+                "(systemctl is-active --quiet httpd2 || systemctl is-active --quiet apache2) && echo WEB_OK=yes || echo WEB_OK=no" \
                 2>/dev/null || true)"
-            [[ "$srv_out" == *"NFS_OK=yes"* ]] && hqsrv_nfs="yes" || hqsrv_reasons+=("nfs: проверьте rpcbind/nfs-server и экспорт $NFS_EXPORT_DIR на HQ-SRV")
-            [[ "$srv_out" == *"WEB_OK=yes"* ]] && hqsrv_web="yes" || hqsrv_reasons+=("web-сервер не активен")
+            [[ "$web_out" == *"WEB_OK=yes"* ]] && hqsrv_web="yes" || hqsrv_reasons+=("web-сервер не активен")
         fi
 
         local hqsrv_r=""
@@ -1170,6 +1218,7 @@ systemctl enable --now chronyd 2>/dev/null || systemctl enable --now chrony 2>/d
 systemctl restart chronyd 2>/dev/null || systemctl restart chrony 2>/dev/null || true
 
 modprobe nfs nfsv3 2>/dev/null || true
+control rpcbind server 2>/dev/null || true
 systemctl enable --now rpcbind >/dev/null 2>&1 || true
 systemctl restart rpcbind >/dev/null 2>&1 || true
 systemctl enable --now nfs-client.target 2>/dev/null || systemctl enable --now nfs-client 2>/dev/null || true
@@ -1198,8 +1247,9 @@ mkdir -p "$CLI_NFS_MOUNT" && chmod 777 "$CLI_NFS_MOUNT"
 sed -i "\|$CLI_NFS_MOUNT[[:space:]]|d" /etc/fstab 2>/dev/null || true
 echo "$IP_HQ_SRV:$NFS_EXPORT_DIR $CLI_NFS_MOUNT nfs defaults,_netdev,nofail 0 0" >> /etc/fstab
 
+umount -l "$CLI_NFS_MOUNT" 2>/dev/null || true
 mount -a >/dev/null 2>&1 || true
-if ! mountpoint -q "$CLI_NFS_MOUNT"; then
+if ! awk -v m="$CLI_NFS_MOUNT" '$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null; then
     mount -t nfs -o vers=4 "$IP_HQ_SRV:$NFS_EXPORT_DIR" "$CLI_NFS_MOUNT" >/dev/null 2>&1 || \
         mount -t nfs -o vers=3 "$IP_HQ_SRV:$NFS_EXPORT_DIR" "$CLI_NFS_MOUNT" >/dev/null 2>&1 || true
 fi
@@ -1221,11 +1271,11 @@ apt-get $APT_OPTS install -y yandex-browser 2>/dev/null || apt-get $APT_OPTS ins
 EOF
         local cli_out
         cli_out="$(ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
-            "grep -q '^search ' /etc/resolv.conf && echo RES_OK=yes || echo RES_OK=no; (net ads testjoin >/dev/null 2>&1 || realm list 2>/dev/null | grep -qiE '${SEARCH_DOMAIN}|hq\.local') && echo AD_OK=yes || echo AD_OK=no; (mountpoint -q '$CLI_NFS_MOUNT' || awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null) && echo NFS_OK=yes || echo NFS_OK=no; (command -v yandex-browser >/dev/null 2>&1 || command -v yandex-browser-stable >/dev/null 2>&1 || rpm -q yandex-browser yandex-browser-stable >/dev/null 2>&1) && echo BR_OK=yes || echo BR_OK=no; (systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony) && echo CH_OK=yes || echo CH_OK=no" \
+            "grep -q '^search ' /etc/resolv.conf && echo RES_OK=yes || echo RES_OK=no; (net ads testjoin >/dev/null 2>&1 || realm list 2>/dev/null | grep -qiE '${SEARCH_DOMAIN}|hq\.local') && echo AD_OK=yes || echo AD_OK=no; awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null && echo NFS_OK=yes || echo NFS_OK=no; (command -v yandex-browser >/dev/null 2>&1 || command -v yandex-browser-stable >/dev/null 2>&1 || rpm -q yandex-browser yandex-browser-stable >/dev/null 2>&1) && echo BR_OK=yes || echo BR_OK=no; (systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony) && echo CH_OK=yes || echo CH_OK=no" \
             2>/dev/null || true)"
         [[ "$cli_out" == *"RES_OK=no"* ]] && cli_reasons+=("resolv.conf: нет строки search")
         [[ "$cli_out" == *"AD_OK=yes"* ]] && cli_ad="yes" || cli_reasons+=("domain: ввод в домен не выполнен (проверь DNS/KDC/SRV $SEARCH_DOMAIN)")
-        [[ "$cli_out" == *"NFS_OK=yes"* ]] && cli_nfs="yes" || cli_reasons+=("nfs: проверьте доступность $IP_HQ_SRV:$NFS_EXPORT_DIR и rpcbind/nfs-client на HQ-CLI")
+        [[ "$cli_out" == *"NFS_OK=yes"* ]] && cli_nfs="yes" || cli_reasons+=("nfs: не смонтирован $IP_HQ_SRV:$NFS_EXPORT_DIR в $CLI_NFS_MOUNT")
         [[ "$cli_out" == *"BR_OK=yes"* ]] && cli_browser="yes" || cli_reasons+=("yandex-browser не найден")
         [[ "$cli_out" == *"CH_OK=yes"* ]] && cli_chrony="yes" || cli_reasons+=("chrony на HQ-CLI не активен")
 
