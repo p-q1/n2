@@ -285,9 +285,6 @@ mod2_run() {
             \mv -f "$tmp3" "$hist_file"
             rm -f "$tmp1" "$tmp2" 2>/dev/null || true
         fi
-
-        history -c 2>/dev/null || true
-        history -r "$hist_file" 2>/dev/null || true
     }
 
     detect_role() {
@@ -580,7 +577,7 @@ EOF
     ssh_key_only() {
         local port="$1" target="$2"
         shift 2
-        ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -o ConnectTimeout=5 -p "$port" "$target" "$@"
     }
 
@@ -752,7 +749,7 @@ EOF
                 return 0
             fi
 
-            sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            sshpass -p "$SSH_PASS" ssh -n -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o NumberOfPasswordPrompts=1 -o ConnectTimeout=5 -o PreferredAuthentications=password \
                 -o PubkeyAuthentication=no -p "$p" "${u}@${h}" "$repair_cmd" >/dev/null 2>&1 || true
 
@@ -912,7 +909,7 @@ EOF
         [ "${#br_reasons[@]}" -gt 0 ] && br_reason_str="$(printf '%s; ' "${br_reasons[@]}")" && br_reason_str="${br_reason_str%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV (LOCAL)" "$br_reason_str" "samba - $samba_ok" "docker - $docker_ok" "chrony - $chrony_br_ok"
 
-        # 2. BR-SRV -> ISP (Chrony stratum + Nginx reverse proxy + Basic Auth)
+        # 2. BR-SRV -> ISP
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> ISP"
         local isp_ping="no" isp_chrony="no" isp_ipt="no" isp_nginx="no" isp_reasons=()
         ping -c 1 -W 2 "$IP_ISP_EXT" >/dev/null 2>&1 && isp_ping="yes" || isp_reasons+=("нет ping до $IP_ISP_EXT")
@@ -1102,7 +1099,7 @@ EOF
         [ "${#brrtr_reasons[@]}" -gt 0 ] && brrtr_r="$(printf '%s; ' "${brrtr_reasons[@]}")" && brrtr_r="${brrtr_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> BR-RTR" "$brrtr_r" "chrony - $brrtr_chrony" "ping - $brrtr_ping" "dnat - $brrtr_dnat"
 
-        # 5. BR-SRV -> HQ-SRV (chrony + DNS SRV + NFS + WEB/DB)
+        # 5. BR-SRV -> HQ-SRV
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV"
         local hqsrv_ping="no" hqsrv_nfs="no" hqsrv_web="no" hqsrv_chrony="no" hqsrv_reasons=()
         ping -c 1 -W 2 "$IP_HQ_SRV" >/dev/null 2>&1 && hqsrv_ping="yes" || hqsrv_reasons+=("нет ping до $IP_HQ_SRV")
@@ -1287,7 +1284,7 @@ REMOTE_WEB_SRV
         [ "${#hqsrv_reasons[@]}" -gt 0 ] && hqsrv_r="$(printf '%s; ' "${hqsrv_reasons[@]}")" && hqsrv_r="${hqsrv_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV" "$hqsrv_r" "nfs - $hqsrv_nfs" "web - $hqsrv_web" "chrony - $hqsrv_chrony" "ping - $hqsrv_ping"
 
-        # 6. BR-SRV -> HQ-CLI (без записи логов на диск)
+        # 6. BR-SRV -> HQ-CLI
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-CLI"
         local cli_ping="no" cli_ad="no" cli_nfs="no" cli_browser="no" cli_chrony="no" cli_reasons=()
 
@@ -1593,7 +1590,7 @@ ansible_python_interpreter=/usr/bin/python3
 ansible_ssh_private_key_file=/root/.ssh/ansible
 EOF
         local ans_ok="no" ans_reason=""
-        if (cd /etc/ansible && ansible all -m ping); then
+        if (cd /etc/ansible && ansible all -m ping < /dev/null); then
             ans_ok="yes"
         else
             ans_reason="один или несколько узлов недоступны по SSH/sudo (см. вывод ansible выше)"
@@ -1621,6 +1618,12 @@ EOF
         save_history_clean "node"
         log "Базовая подготовка узла завершена. Ожидайте запуск скрипта на BR-SRV."
     fi
+
+    local fd
+    for fd in $(seq 3 128); do
+        eval "exec ${fd}>&-" 2>/dev/null || true
+    done
+    return 0
 }
 
 mod2_run
