@@ -605,6 +605,17 @@ EOF
         return 1
     }
 
+    ensure_samba_dns_records() {
+        local dc_fqdn="br-srv.${SEARCH_DOMAIN}"
+        local zone="${SEARCH_DOMAIN}"
+        command -v samba-tool >/dev/null 2>&1 || return 0
+
+        samba-tool dns add 127.0.0.1 "$zone" "@" SRV "${dc_fqdn} 389 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+        samba-tool dns add 127.0.0.1 "_ldap._tcp.${zone}" "@" SRV "${dc_fqdn} 389 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+        samba-tool dns add 127.0.0.1 "_kerberos._tcp.${zone}" "@" SRV "${dc_fqdn} 88 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+        samba-tool dns add 127.0.0.1 "$zone" "br-srv" A "$IP_BR_SRV" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+    }
+
     configure_samba_dc() {
         local reason_out_var="$1"
         local err="" prov_out="" prov_rc=0
@@ -687,6 +698,8 @@ EOF
             sleep 2
             wait_s=$((wait_s + 2))
         done
+
+        ensure_samba_dns_records
 
         samba-tool domain passwordsettings set \
             --min-pwd-length=8 --complexity=off \
@@ -1281,9 +1294,10 @@ REMOTE_WEB_SRV
         ping -c 1 -W 2 "$IP_HQ_CLI" >/dev/null 2>&1 && cli_ping="yes" || cli_reasons+=("нет ping до $IP_HQ_CLI")
         cli_step "ping до $IP_HQ_CLI: $cli_ping"
 
-        # Убеждаемся, что служба Samba на BR-SRV запущена и DNS отдаёт записи домена
         systemctl enable --now samba 2>/dev/null || systemctl enable --now samba-dc 2>/dev/null || true
         systemctl restart samba 2>/dev/null || systemctl restart samba-dc 2>/dev/null || true
+        sleep 2
+        ensure_samba_dns_records
 
         if [ -f /var/lib/samba/private/krb5.conf ]; then
             cli_step "копируем /var/lib/samba/private/krb5.conf на $IP_HQ_CLI..."
@@ -1295,7 +1309,8 @@ REMOTE_WEB_SRV
         fi
 
         cli_step "запускаем удалённую настройку на $USER_HQ_CLI@$IP_HQ_CLI:$SSH_PORT_HQ_CLI..."
-        ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
+        local remote_cli_output
+        remote_cli_output="$(ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
             "sudo bash -s -- '$IP_BR_SRV' '$SEARCH_DOMAIN' '$AD_REALM' '$AD_DOMAIN' '$AD_ADMIN_PASS' '$UPSTREAM_DNS' '$IP_ISP_EXT' '$HQ_GROUP' '$IP_HQ_SRV' '$NFS_EXPORT_DIR' '$CLI_NFS_MOUNT'" \
             <<'REMOTE_CLI_EOF'
 set -u
@@ -1311,6 +1326,7 @@ IP_HQ_SRV="$9"
 NFS_EXPORT_DIR="${10}"
 CLI_NFS_MOUNT="${11}"
 DC_FQDN="br-srv.${SEARCH_DOMAIN}"
+JOIN_ERR=""
 
 rlog() {
     printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
@@ -1402,21 +1418,34 @@ ad_joined() {
 if ad_joined; then
     rlog "уже в домене"
 else
+    cmd_out=""
     if command -v adcli >/dev/null 2>&1; then
         rlog "пробуем adcli join (--domain-controller=${DC_FQDN})..."
-        printf '%s\n' "$AD_ADMIN_PASS" | adcli join --domain="${SEARCH_DOMAIN}" --domain-realm="${AD_REALM}" --domain-controller="${DC_FQDN}" --login-user=Administrator --stdin-password >/dev/null 2>&1 || rlog "WARN: adcli join завершился с ошибкой"
+        cmd_out="$(printf '%s\n' "$AD_ADMIN_PASS" | adcli join --domain="${SEARCH_DOMAIN}" --domain-realm="${AD_REALM}" --domain-controller="${DC_FQDN}" --login-user=Administrator --stdin-password 2>&1)" || {
+            rlog "WARN: adcli join завершился с ошибкой"
+            JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
+        }
     fi
     if ! ad_joined && command -v realm >/dev/null 2>&1; then
         rlog "пробуем realm join..."
-        printf '%s\n' "$AD_ADMIN_PASS" | realm join -U Administrator --client-software=sssd "${SEARCH_DOMAIN}" >/dev/null 2>&1 || rlog "WARN: realm join завершился с ошибкой"
+        cmd_out="$(printf '%s\n' "$AD_ADMIN_PASS" | realm join -U Administrator --client-software=sssd "${SEARCH_DOMAIN}" 2>&1)" || {
+            rlog "WARN: realm join завершился с ошибкой"
+            JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
+        }
     fi
     if ! ad_joined && command -v net >/dev/null 2>&1; then
         rlog "пробуем net ads join..."
-        net ads join -U "Administrator%${AD_ADMIN_PASS}" -S "${DC_FQDN}" >/dev/null 2>&1 || rlog "WARN: net ads join завершился с ошибкой"
+        cmd_out="$(net ads join -U "Administrator%${AD_ADMIN_PASS}" -S "${DC_FQDN}" 2>&1)" || {
+            rlog "WARN: net ads join завершился с ошибкой"
+            JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
+        }
     fi
     if ! ad_joined && command -v system-auth >/dev/null 2>&1; then
         rlog "пробуем system-auth write ad..."
-        system-auth write ad "${SEARCH_DOMAIN}" hq-cli "${AD_DOMAIN}" Administrator "${AD_ADMIN_PASS}" >/dev/null 2>&1 || rlog "WARN: system-auth завершился с ошибкой"
+        cmd_out="$(system-auth write ad "${SEARCH_DOMAIN}" hq-cli "${AD_DOMAIN}" Administrator "${AD_ADMIN_PASS}" 2>&1)" || {
+            rlog "WARN: system-auth завершился с ошибкой"
+            JOIN_ERR="$(printf '%s\n' "$cmd_out" | grep -v '^$' | tail -n 1)"
+        }
     fi
 fi
 
@@ -1425,6 +1454,7 @@ systemctl restart sssd >/dev/null 2>&1 || true
 systemctl enable --now winbind >/dev/null 2>&1 || true
 systemctl restart winbind >/dev/null 2>&1 || true
 realm permit --groups "$HQ_GROUP" >/dev/null 2>&1 || true
+[ -n "${JOIN_ERR:-}" ] && printf 'JOIN_ERR=%s\n' "$JOIN_ERR"
 rlog "4/7 готово ($(( $(date +%s) - t3 ))s)"
 
 t4=$(date +%s)
@@ -1482,6 +1512,10 @@ apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout
     yandex-browser >/dev/null 2>&1 || rlog "WARN: yandex-browser не установлен"
 rlog "7/7 готово ($(( $(date +%s) - t6 ))s), всего $(( $(date +%s) - t0 ))s"
 REMOTE_CLI_EOF
+)"
+        printf '%s\n' "$remote_cli_output" | grep -v '^JOIN_ERR=' || true
+        local join_err_line
+        join_err_line="$(printf '%s\n' "$remote_cli_output" | grep '^JOIN_ERR=' | tail -n 1 | sed 's/^JOIN_ERR=//')"
 
         if ! ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
             "awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts" >/dev/null 2>&1; then
@@ -1499,7 +1533,7 @@ REMOTE_CLI_EOF
             "grep -q '^search ' /etc/resolv.conf && echo RES_OK=yes || echo RES_OK=no; (net ads testjoin >/dev/null 2>&1 || realm list 2>/dev/null | grep -qiE '${SEARCH_DOMAIN}|${AD_REALM}|hq\.local' || wbinfo -t >/dev/null 2>&1) && echo AD_OK=yes || echo AD_OK=no; awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null && echo NFS_OK=yes || echo NFS_OK=no; (command -v yandex-browser-stable >/dev/null 2>&1 || command -v yandex-browser >/dev/null 2>&1 || rpm -q yandex-browser yandex-browser-stable >/dev/null 2>&1) && echo BR_OK=yes || echo BR_OK=no; (systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony) && echo CH_OK=yes || echo CH_OK=no" \
             2>/dev/null || true)"
         [[ "$cli_out" == *"RES_OK=no"* ]] && cli_reasons+=("resolv.conf: нет строки search")
-        [[ "$cli_out" == *"AD_OK=yes"* ]] && cli_ad="yes" || cli_reasons+=("domain: ввод в домен не выполнен")
+        [[ "$cli_out" == *"AD_OK=yes"* ]] && cli_ad="yes" || cli_reasons+=("domain: ${join_err_line:-ввод в домен не выполнен}")
         [[ "$cli_out" == *"NFS_OK=yes"* ]] && cli_nfs="yes" || cli_reasons+=("nfs: не смонтирован $IP_HQ_SRV:$NFS_EXPORT_DIR в $CLI_NFS_MOUNT")
         [[ "$cli_out" == *"BR_OK=yes"* ]] && cli_browser="yes" || cli_reasons+=("yandex-browser не найден")
         [[ "$cli_out" == *"CH_OK=yes"* ]] && cli_chrony="yes" || cli_reasons+=("chrony на HQ-CLI не активен")
