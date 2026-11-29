@@ -425,7 +425,6 @@ mod2_run() {
         systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
     }
 
-    # Локальная настройка RAID и экспорта NFS на HQ-SRV
     configure_local_raid_hq_srv() {
         clear
         echo "=== HQ-SRV: ЛОКАЛЬНАЯ НАСТРОЙКА RAID И NFS ==="
@@ -603,9 +602,8 @@ EOF
 
     configure_samba_dc() {
         local reason_out_var="$1"
-        local err="" prov_log=""
+        local err="" prov_out="" prov_rc=0
         local br_fqdn="br-srv.${SEARCH_DOMAIN}"
-        local prov_log_file="/var/log/samba-provision.log"
 
         dc_log "Шаг 1/6: установка hostname '${br_fqdn}' и запись в /etc/hosts (IP ${IP_BR_SRV})"
         hostnamectl set-hostname "$br_fqdn" 2>/dev/null || hostname "$br_fqdn" 2>/dev/null || true
@@ -630,31 +628,19 @@ EOF
         fi
 
         if [ ! -f /var/lib/samba/private/sam.ldb ]; then
-            dc_log "Шаг 4/6: база /var/lib/samba/private/sam.ldb не найдена — готовим чистую инициализацию домена '${AD_REALM}' (${AD_DOMAIN})"
+            dc_log "Шаг 4/6: база /var/lib/samba/private/sam.ldb не найдена — инициализация домена '${AD_REALM}' (${AD_DOMAIN})"
             systemctl stop samba samba-dc smb smbd nmbd winbind 2>/dev/null || true
             rm -f /etc/samba/smb.conf 2>/dev/null || true
             rm -rf /var/lib/samba /var/cache/samba 2>/dev/null || true
-            mkdir -p /var/lib/samba/sysvol /var/log
+            mkdir -p /var/lib/samba/sysvol
 
-            dc_log "Шаг 4/6: запуск samba-tool domain provision (лог пишется в ${prov_log_file})..."
-            samba-tool domain provision --use-rfc2307 \
+            prov_out="$(samba-tool domain provision --use-rfc2307 \
                 --realm="$AD_REALM" --domain="$AD_DOMAIN" --adminpass="$AD_ADMIN_PASS" \
-                --dns-backend=SAMBA_INTERNAL --server-role=dc < /dev/null > "$prov_log_file" 2>&1 &
-            local prov_pid=$!
-            local dots=0
-            while kill -0 "$prov_pid" 2>/dev/null; do
-                dots=$((dots + 1))
-                local last_line
-                last_line="$(tail -n 1 "$prov_log_file" 2>/dev/null | tr -d '\r' || true)"
-                dc_log "provision выполняется (${dots}0s): ${last_line:-генерация схемы и каталога AD...}"
-                sleep 10
-            done
-            wait "$prov_pid"
-            local prov_rc=$?
-            prov_log="$(cat "$prov_log_file" 2>/dev/null || true)"
+                --dns-backend=SAMBA_INTERNAL --server-role=dc < /dev/null 2>&1)"
+            prov_rc=$?
             if [ "$prov_rc" -ne 0 ] || [ ! -f /var/lib/samba/private/sam.ldb ]; then
-                err="$(printf '%s\n' "$prov_log" | grep -v '^$' | tail -n 1)"
-                dc_log "ОШИБКА provision (код ${prov_rc}): ${err:-см. ${prov_log_file}}"
+                err="$(printf '%s\n' "$prov_out" | grep -v '^$' | tail -n 1)"
+                dc_log "ОШИБКА provision (код ${prov_rc}): ${err:-ошибка samba-tool}"
                 printf -v "$reason_out_var" "samba: provision (${err:-ошибка samba-tool})"
                 return 1
             fi
@@ -1274,15 +1260,12 @@ REMOTE_WEB_SRV
         [ "${#hqsrv_reasons[@]}" -gt 0 ] && hqsrv_r="$(printf '%s; ' "${hqsrv_reasons[@]}")" && hqsrv_r="${hqsrv_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV" "$hqsrv_r" "nfs - $hqsrv_nfs" "web - $hqsrv_web" "chrony - $hqsrv_chrony" "ping - $hqsrv_ping"
 
-        # 6. BR-SRV -> HQ-CLI (AD + NFS + hosts для прокси + браузер + chrony с подробным логированием)
+        # 6. BR-SRV -> HQ-CLI (без записи логов на диск)
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-CLI"
         local cli_ping="no" cli_ad="no" cli_nfs="no" cli_browser="no" cli_chrony="no" cli_reasons=()
-        local cli_log_local="/var/log/hq-cli-br-srv.log"
-        : > "$cli_log_local"
 
         cli_step() {
-            local msg="$1"
-            printf '\033[1;36m[%s] [HQ-CLI]\033[0m %s\n' "$(date '+%H:%M:%S')" "$msg" | tee -a "$cli_log_local"
+            printf '\033[1;36m[%s] [HQ-CLI]\033[0m %s\n' "$(date '+%H:%M:%S')" "$*"
         }
 
         ping -c 1 -W 2 "$IP_HQ_CLI" >/dev/null 2>&1 && cli_ping="yes" || cli_reasons+=("нет ping до $IP_HQ_CLI")
@@ -1290,17 +1273,17 @@ REMOTE_WEB_SRV
 
         if [ -f /var/lib/samba/private/krb5.conf ]; then
             cli_step "копируем /var/lib/samba/private/krb5.conf на $IP_HQ_CLI..."
-            if scp_key_only "$SSH_PORT_HQ_CLI" /var/lib/samba/private/krb5.conf "$USER_HQ_CLI@$IP_HQ_CLI:/tmp/krb5.conf" >>"$cli_log_local" 2>&1; then
+            if scp_key_only "$SSH_PORT_HQ_CLI" /var/lib/samba/private/krb5.conf "$USER_HQ_CLI@$IP_HQ_CLI:/tmp/krb5.conf" >/dev/null 2>&1; then
                 cli_step "krb5.conf скопирован"
             else
                 cli_step "WARN: не удалось скопировать krb5.conf (проверьте SSH ключ/доступ)"
             fi
         fi
 
-        cli_step "запускаем удалённую настройку на $USER_HQ_CLI@$IP_HQ_CLI:$SSH_PORT_HQ_CLI (лог на клиенте: /var/log/hq-cli-setup.log)..."
+        cli_step "запускаем удалённую настройку на $USER_HQ_CLI@$IP_HQ_CLI:$SSH_PORT_HQ_CLI..."
         ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
             "sudo bash -s -- '$IP_BR_SRV' '$SEARCH_DOMAIN' '$AD_REALM' '$AD_DOMAIN' '$AD_ADMIN_PASS' '$UPSTREAM_DNS' '$IP_ISP_EXT' '$HQ_GROUP' '$IP_HQ_SRV' '$NFS_EXPORT_DIR' '$CLI_NFS_MOUNT'" \
-            <<'REMOTE_CLI_EOF' 2>&1 | tee -a "$cli_log_local"
+            <<'REMOTE_CLI_EOF'
 set -u
 IP_BR_SRV="$1"
 SEARCH_DOMAIN="$2"
@@ -1314,10 +1297,8 @@ IP_HQ_SRV="$9"
 NFS_EXPORT_DIR="${10}"
 CLI_NFS_MOUNT="${11}"
 
-LOGF="/var/log/hq-cli-setup.log"
-: > "$LOGF"
 rlog() {
-    printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$LOGF"
+    printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
 }
 
 t0=$(date +%s)
@@ -1325,7 +1306,7 @@ rlog "1/7: отключаем avahi-daemon и обновляем /etc/hosts + /e
 systemctl stop avahi-daemon 2>/dev/null || true
 systemctl disable avahi-daemon 2>/dev/null || true
 grep -qE "(^|[[:space:]])br-srv\.${SEARCH_DOMAIN}([[:space:]]|$)" /etc/hosts || \
-    echo "$IP_BR_SRV br-srv.${SEARCH_DOMAIN} br-srv.${AD_REALM,,} ${AD_REALM,,}" >> /etc/hosts
+    echo "$IP_BR_SRV br-srv.${SEARCH_DOMAIN} br-srv.${AD_REALM,,} br-srv ${AD_REALM,,}" >> /etc/hosts
 grep -qE "(^|[[:space:]])web\.au-team\.irpo([[:space:]]|$)" /etc/hosts || \
     echo "${IP_ISP_EXT} web.au-team.irpo docker.au-team.irpo" >> /etc/hosts
 
@@ -1339,15 +1320,18 @@ rlog "1/7 готово ($(( $(date +%s) - t0 ))s)"
 
 t1=$(date +%s)
 rlog "2/7: apt-get update и установка пакетов AD/SSSD/NFS..."
-apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 update -y >>"$LOGF" 2>&1 || rlog "WARN: apt update вернул не-0"
+apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 update -y >/dev/null 2>&1 || rlog "WARN: apt update вернул не-0"
 apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y \
-    task-auth-ad-sssd realmd sssd sssd-ad adcli nfs-clients rpcbind >>"$LOGF" 2>&1 || rlog "WARN: часть пакетов AD/NFS не установилась"
+    task-auth-ad-sssd realmd sssd sssd-ad adcli samba-winbind-clients nfs-clients rpcbind >/dev/null 2>&1 || \
+apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y \
+    realmd sssd sssd-ad adcli nfs-clients rpcbind >/dev/null 2>&1 || rlog "WARN: часть пакетов AD/NFS не установилась"
 rlog "2/7 готово ($(( $(date +%s) - t1 ))s)"
 
 t2=$(date +%s)
 rlog "3/7: настройка /etc/krb5.conf и chrony..."
 if [ -f /tmp/krb5.conf ]; then
     cp -f /tmp/krb5.conf /etc/krb5.conf
+    rm -f /tmp/krb5.conf
 else
     cat > /etc/krb5.conf <<KRB
 [libdefaults]
@@ -1388,33 +1372,43 @@ rlog "3/7 готово ($(( $(date +%s) - t2 ))s)"
 
 t3=$(date +%s)
 rlog "4/7: ввод в домен ${SEARCH_DOMAIN}..."
-if net ads testjoin >>"$LOGF" 2>&1 || realm list 2>/dev/null | grep -qiE "${SEARCH_DOMAIN}|hq\.local"; then
+ad_joined() {
+    net ads testjoin >/dev/null 2>&1 || \
+    realm list 2>/dev/null | grep -qiE "${SEARCH_DOMAIN}|${AD_REALM}|hq\.local" || \
+    wbinfo -t >/dev/null 2>&1
+}
+
+if ad_joined; then
     rlog "уже в домене"
 else
-    if command -v kinit >/dev/null 2>&1; then
-        printf '%s\n' "$AD_ADMIN_PASS" | kinit "Administrator@${AD_REALM}" >>"$LOGF" 2>&1 || true
-    fi
-    if command -v system-auth >/dev/null 2>&1; then
-        rlog "пробуем system-auth write ad..."
-        system-auth write ad "${SEARCH_DOMAIN}" hq-cli "${AD_DOMAIN}" Administrator "${AD_ADMIN_PASS}" >>"$LOGF" 2>&1 || rlog "WARN: system-auth завершился с ошибкой"
-    fi
-    if ! net ads testjoin >>"$LOGF" 2>&1 && ! realm list 2>/dev/null | grep -qiE "${SEARCH_DOMAIN}|hq\.local"; then
-        rlog "пробуем realm join..."
-        printf '%s\n' "$AD_ADMIN_PASS" | realm join -U Administrator --client-software=sssd "${SEARCH_DOMAIN}" >>"$LOGF" 2>&1 || rlog "WARN: realm join завершился с ошибкой"
-    fi
-    if ! net ads testjoin >>"$LOGF" 2>&1 && ! realm list 2>/dev/null | grep -qiE "${SEARCH_DOMAIN}|hq\.local" && command -v adcli >/dev/null 2>&1; then
+    if command -v adcli >/dev/null 2>&1; then
         rlog "пробуем adcli join..."
-        printf '%s\n' "$AD_ADMIN_PASS" | adcli join --verbose --domain="${SEARCH_DOMAIN}" --domain-realm="${AD_REALM}" --login-user=Administrator --stdin-password >>"$LOGF" 2>&1 || rlog "WARN: adcli join завершился с ошибкой"
+        printf '%s\n' "$AD_ADMIN_PASS" | adcli join --domain="${SEARCH_DOMAIN}" --domain-realm="${AD_REALM}" --domain-controller="br-srv.${SEARCH_DOMAIN}" --login-user=Administrator --stdin-password >/dev/null 2>&1 || rlog "WARN: adcli join завершился с ошибкой"
+    fi
+    if ! ad_joined && command -v realm >/dev/null 2>&1; then
+        rlog "пробуем realm join..."
+        printf '%s\n' "$AD_ADMIN_PASS" | realm join -U Administrator --client-software=sssd "${SEARCH_DOMAIN}" >/dev/null 2>&1 || rlog "WARN: realm join завершился с ошибкой"
+    fi
+    if ! ad_joined && command -v net >/dev/null 2>&1; then
+        rlog "пробуем net ads join..."
+        net ads join -U "Administrator%${AD_ADMIN_PASS}" -S "br-srv.${SEARCH_DOMAIN}" >/dev/null 2>&1 || rlog "WARN: net ads join завершился с ошибкой"
+    fi
+    if ! ad_joined && command -v system-auth >/dev/null 2>&1; then
+        rlog "пробуем system-auth write ad..."
+        system-auth write ad "${SEARCH_DOMAIN}" hq-cli "${AD_DOMAIN}" Administrator "${AD_ADMIN_PASS}" >/dev/null 2>&1 || rlog "WARN: system-auth завершился с ошибкой"
     fi
 fi
-systemctl enable --now sssd >>"$LOGF" 2>&1 || true
-systemctl restart sssd >>"$LOGF" 2>&1 || true
-realm permit --groups "$HQ_GROUP" >>"$LOGF" 2>&1 || true
+
+systemctl enable --now sssd >/dev/null 2>&1 || true
+systemctl restart sssd >/dev/null 2>&1 || true
+systemctl enable --now winbind >/dev/null 2>&1 || true
+systemctl restart winbind >/dev/null 2>&1 || true
+realm permit --groups "$HQ_GROUP" >/dev/null 2>&1 || true
 rlog "4/7 готово ($(( $(date +%s) - t3 ))s)"
 
 t4=$(date +%s)
 rlog "5/7: настройка sudoers для группы ${HQ_GROUP}..."
-control sudo public >>"$LOGF" 2>&1 || true
+control sudo public >/dev/null 2>&1 || true
 HQ_GID=$(getent group "$HQ_GROUP" 2>/dev/null | cut -d: -f3 || true)
 if [ -n "${HQ_GID:-}" ]; then
     printf '%%#%s ALL=(root) /usr/bin/cat, /usr/bin/grep, /usr/bin/id\n' "$HQ_GID" > /etc/sudoers.d/hq_restricted
@@ -1422,15 +1416,15 @@ else
     echo "%$HQ_GROUP ALL=(root) /usr/bin/cat, /usr/bin/grep, /usr/bin/id" > /etc/sudoers.d/hq_restricted
 fi
 chmod 0440 /etc/sudoers.d/hq_restricted
-visudo -cf /etc/sudoers.d/hq_restricted >>"$LOGF" 2>&1 || true
+visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1 || true
 rlog "5/7 готово ($(( $(date +%s) - t4 ))s)"
 
 t5=$(date +%s)
 rlog "6/7: монтирование NFS ${IP_HQ_SRV}:${NFS_EXPORT_DIR} -> ${CLI_NFS_MOUNT}..."
 modprobe nfs nfsv3 2>/dev/null || true
 control rpcbind server 2>/dev/null || true
-systemctl enable --now rpcbind >>"$LOGF" 2>&1 || true
-systemctl restart rpcbind >>"$LOGF" 2>&1 || true
+systemctl enable --now rpcbind >/dev/null 2>&1 || true
+systemctl restart rpcbind >/dev/null 2>&1 || true
 systemctl enable --now nfs-client.target 2>/dev/null || systemctl enable --now nfs-client 2>/dev/null || true
 
 mkdir -p "$CLI_NFS_MOUNT" && chmod 777 "$CLI_NFS_MOUNT"
@@ -1438,10 +1432,10 @@ sed -i "\|$CLI_NFS_MOUNT[[:space:]]|d" /etc/fstab 2>/dev/null || true
 echo "$IP_HQ_SRV:$NFS_EXPORT_DIR $CLI_NFS_MOUNT nfs defaults,_netdev,nofail,timeo=30,retrans=2 0 0" >> /etc/fstab
 
 umount -l "$CLI_NFS_MOUNT" 2>/dev/null || true
-timeout 20 mount -a >>"$LOGF" 2>&1 || rlog "WARN: mount -a вернул ошибку/таймаут"
+timeout 20 mount -a >/dev/null 2>&1 || rlog "WARN: mount -a вернул ошибку/таймаут"
 if ! awk -v m="$CLI_NFS_MOUNT" '$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null; then
-    timeout 20 mount -t nfs -o vers=4,timeo=30,retrans=2 "$IP_HQ_SRV:$NFS_EXPORT_DIR" "$CLI_NFS_MOUNT" >>"$LOGF" 2>&1 || \
-        timeout 20 mount -t nfs -o vers=3,timeo=30,retrans=2 "$IP_HQ_SRV:$NFS_EXPORT_DIR" "$CLI_NFS_MOUNT" >>"$LOGF" 2>&1 || \
+    timeout 20 mount -t nfs -o vers=4,timeo=30,retrans=2 "$IP_HQ_SRV:$NFS_EXPORT_DIR" "$CLI_NFS_MOUNT" >/dev/null 2>&1 || \
+        timeout 20 mount -t nfs -o vers=3,timeo=30,retrans=2 "$IP_HQ_SRV:$NFS_EXPORT_DIR" "$CLI_NFS_MOUNT" >/dev/null 2>&1 || \
         rlog "WARN: прямой mount -t nfs (vers=4/3) не прошёл"
 fi
 
@@ -1462,31 +1456,30 @@ rlog "6/7 готово ($(( $(date +%s) - t5 ))s)"
 t6=$(date +%s)
 rlog "7/7: установка yandex-browser-stable..."
 apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y \
-    yandex-browser-stable >>"$LOGF" 2>&1 || \
+    yandex-browser-stable >/dev/null 2>&1 || \
 apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y \
-    yandex-browser >>"$LOGF" 2>&1 || rlog "WARN: yandex-browser не установлен"
+    yandex-browser >/dev/null 2>&1 || rlog "WARN: yandex-browser не установлен"
 rlog "7/7 готово ($(( $(date +%s) - t6 ))s), всего $(( $(date +%s) - t0 ))s"
 REMOTE_CLI_EOF
 
-        # Если NFS на HQ-CLI не смонтировался, пробуем ещё раз принудительно поднять экспорт на HQ-SRV и смонтировать на HQ-CLI
         if ! ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
             "awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts" >/dev/null 2>&1; then
             cli_step "повторная проверка экспорта на $IP_HQ_SRV и монтирования на $IP_HQ_CLI..."
             ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
                 "sudo bash -c 'mount -a 2>/dev/null || true; mkdir -p \"$NFS_EXPORT_DIR\" && chmod 777 \"$NFS_EXPORT_DIR\"; grep -q \"^$NFS_EXPORT_DIR \" /etc/exports 2>/dev/null || echo \"$NFS_EXPORT_DIR *(rw,no_root_squash,sync,no_subtree_check,insecure)\" >> /etc/exports; systemctl enable --now rpcbind nfs-server 2>/dev/null || true; exportfs -ra 2>/dev/null || true'" \
-                >>"$cli_log_local" 2>&1 || true
+                >/dev/null 2>&1 || true
             ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
                 "sudo bash -c 'mkdir -p \"$CLI_NFS_MOUNT\"; mount -t nfs -o vers=4,timeo=20,retrans=2 \"$IP_HQ_SRV:$NFS_EXPORT_DIR\" \"$CLI_NFS_MOUNT\" 2>/dev/null || mount -t nfs -o vers=3,timeo=20,retrans=2 \"$IP_HQ_SRV:$NFS_EXPORT_DIR\" \"$CLI_NFS_MOUNT\" 2>/dev/null || true'" \
-                >>"$cli_log_local" 2>&1 || true
+                >/dev/null 2>&1 || true
         fi
 
         local cli_out
         cli_out="$(ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
-            "grep -q '^search ' /etc/resolv.conf && echo RES_OK=yes || echo RES_OK=no; (net ads testjoin >/dev/null 2>&1 || realm list 2>/dev/null | grep -qiE '${SEARCH_DOMAIN}|hq\.local') && echo AD_OK=yes || echo AD_OK=no; awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null && echo NFS_OK=yes || echo NFS_OK=no; (command -v yandex-browser-stable >/dev/null 2>&1 || command -v yandex-browser >/dev/null 2>&1 || rpm -q yandex-browser yandex-browser-stable >/dev/null 2>&1) && echo BR_OK=yes || echo BR_OK=no; (systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony) && echo CH_OK=yes || echo CH_OK=no" \
+            "grep -q '^search ' /etc/resolv.conf && echo RES_OK=yes || echo RES_OK=no; (net ads testjoin >/dev/null 2>&1 || realm list 2>/dev/null | grep -qiE '${SEARCH_DOMAIN}|${AD_REALM}|hq\.local' || wbinfo -t >/dev/null 2>&1) && echo AD_OK=yes || echo AD_OK=no; awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null && echo NFS_OK=yes || echo NFS_OK=no; (command -v yandex-browser-stable >/dev/null 2>&1 || command -v yandex-browser >/dev/null 2>&1 || rpm -q yandex-browser yandex-browser-stable >/dev/null 2>&1) && echo BR_OK=yes || echo BR_OK=no; (systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony) && echo CH_OK=yes || echo CH_OK=no" \
             2>/dev/null || true)"
         [[ "$cli_out" == *"RES_OK=no"* ]] && cli_reasons+=("resolv.conf: нет строки search")
-        [[ "$cli_out" == *"AD_OK=yes"* ]] && cli_ad="yes" || cli_reasons+=("domain: ввод в домен не выполнен (см. /var/log/hq-cli-setup.log на HQ-CLI)")
-        [[ "$cli_out" == *"NFS_OK=yes"* ]] && cli_nfs="yes" || cli_reasons+=("nfs: не смонтирован $IP_HQ_SRV:$NFS_EXPORT_DIR в $CLI_NFS_MOUNT (см. /var/log/hq-cli-setup.log)")
+        [[ "$cli_out" == *"AD_OK=yes"* ]] && cli_ad="yes" || cli_reasons+=("domain: ввод в домен не выполнен")
+        [[ "$cli_out" == *"NFS_OK=yes"* ]] && cli_nfs="yes" || cli_reasons+=("nfs: не смонтирован $IP_HQ_SRV:$NFS_EXPORT_DIR в $CLI_NFS_MOUNT")
         [[ "$cli_out" == *"BR_OK=yes"* ]] && cli_browser="yes" || cli_reasons+=("yandex-browser не найден")
         [[ "$cli_out" == *"CH_OK=yes"* ]] && cli_chrony="yes" || cli_reasons+=("chrony на HQ-CLI не активен")
 
