@@ -556,7 +556,7 @@ EOF
 
         mkdir -p "$NFS_EXPORT_DIR" && chmod 777 "$NFS_EXPORT_DIR"
         grep -q "^$NFS_EXPORT_DIR[[:space:]]" /etc/exports 2>/dev/null || \
-            echo "$NFS_EXPORT_DIR $HQ_CLI_NET(rw,no_root_squash,sync,no_subtree_check)" >> /etc/exports
+            echo "$NFS_EXPORT_DIR *(rw,no_root_squash,sync,no_subtree_check,insecure)" >> /etc/exports
         control rpcbind server 2>/dev/null || true
         systemctl enable --now rpcbind 2>/dev/null || true
         systemctl restart rpcbind 2>/dev/null || true
@@ -616,7 +616,7 @@ EOF
 
         if ! command -v samba-tool >/dev/null 2>&1; then
             dc_log "Шаг 3/6: samba-tool не найден, устанавливаем пакеты Samba DC..."
-            apt-get $APT_OPTS install -y task-samba-dc samba-client samba-winbind krb5-kdc 2>/dev/null || \
+            apt-get $APT_OPTS install -y task-samba-dc samba-client samba-winbind 2>/dev/null || \
                 apt-get $APT_OPTS install -y samba-dc samba-client samba-winbind 2>/dev/null || \
                 apt-get $APT_OPTS install -y samba samba-client 2>/dev/null || true
         else
@@ -1142,6 +1142,7 @@ RAID_MOUNT="$1"
 NFS_EXPORT_DIR="$2"
 HQ_CLI_NET="$3"
 
+mount -a >/dev/null 2>&1 || true
 mkdir -p "$RAID_MOUNT" "$NFS_EXPORT_DIR"
 chmod 777 "$NFS_EXPORT_DIR"
 
@@ -1155,9 +1156,9 @@ control rpcbind server 2>/dev/null || true
 systemctl enable --now rpcbind >/dev/null 2>&1 || true
 systemctl restart rpcbind >/dev/null 2>&1 || true
 
-[ -f /etc/exports ] || touch /etc/exports
-grep -q "^${NFS_EXPORT_DIR}[[:space:]]" /etc/exports 2>/dev/null || \
-    echo "${NFS_EXPORT_DIR} ${HQ_CLI_NET}(rw,no_root_squash,sync,no_subtree_check)" >> /etc/exports
+: > /etc/exports
+echo "${NFS_EXPORT_DIR} *(rw,no_root_squash,sync,no_subtree_check,insecure)" >> /etc/exports
+echo "${NFS_EXPORT_DIR} ${HQ_CLI_NET}(rw,no_root_squash,sync,no_subtree_check,insecure)" >> /etc/exports
 
 systemctl enable --now nfs-server >/dev/null 2>&1 || systemctl enable --now nfsd >/dev/null 2>&1 || true
 systemctl restart nfs-server >/dev/null 2>&1 || systemctl restart nfsd >/dev/null 2>&1 || true
@@ -1323,7 +1324,8 @@ t0=$(date +%s)
 rlog "1/7: отключаем avahi-daemon и обновляем /etc/hosts + /etc/resolv.conf"
 systemctl stop avahi-daemon 2>/dev/null || true
 systemctl disable avahi-daemon 2>/dev/null || true
-grep -q "$IP_BR_SRV" /etc/hosts || echo "$IP_BR_SRV br-srv.${SEARCH_DOMAIN} br-srv.${AD_REALM,,} ${AD_REALM,,}" >> /etc/hosts
+grep -qE "(^|[[:space:]])br-srv\.${SEARCH_DOMAIN}([[:space:]]|$)" /etc/hosts || \
+    echo "$IP_BR_SRV br-srv.${SEARCH_DOMAIN} br-srv.${AD_REALM,,} ${AD_REALM,,}" >> /etc/hosts
 grep -qE "(^|[[:space:]])web\.au-team\.irpo([[:space:]]|$)" /etc/hosts || \
     echo "${IP_ISP_EXT} web.au-team.irpo docker.au-team.irpo" >> /etc/hosts
 
@@ -1339,18 +1341,39 @@ t1=$(date +%s)
 rlog "2/7: apt-get update и установка пакетов AD/SSSD/NFS..."
 apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 update -y >>"$LOGF" 2>&1 || rlog "WARN: apt update вернул не-0"
 apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y \
-    task-auth-ad-sssd realmd sssd sssd-ad adcli nfs-clients rpcbind krb5-utils >>"$LOGF" 2>&1 || \
-apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y \
-    realmd sssd sssd-ad adcli nfs-clients rpcbind krb5 >>"$LOGF" 2>&1 || rlog "WARN: часть пакетов AD/NFS не установилась"
+    task-auth-ad-sssd realmd sssd sssd-ad adcli nfs-clients rpcbind >>"$LOGF" 2>&1 || rlog "WARN: часть пакетов AD/NFS не установилась"
 rlog "2/7 готово ($(( $(date +%s) - t1 ))s)"
 
 t2=$(date +%s)
 rlog "3/7: настройка /etc/krb5.conf и chrony..."
 if [ -f /tmp/krb5.conf ]; then
     cp -f /tmp/krb5.conf /etc/krb5.conf
-    sed -i 's/dns_lookup_kdc = false/dns_lookup_kdc = true/' /etc/krb5.conf 2>/dev/null || true
-    sed -i 's/dns_lookup_realm = true/dns_lookup_realm = false/' /etc/krb5.conf 2>/dev/null || true
+else
+    cat > /etc/krb5.conf <<KRB
+[libdefaults]
+    default_realm = ${AD_REALM}
+    dns_lookup_realm = false
+    dns_lookup_kdc = false
+    ticket_lifetime = 24h
+    renew_lifetime = 7d
+    forwardable = true
+
+[realms]
+    ${AD_REALM} = {
+        kdc = br-srv.${SEARCH_DOMAIN}
+        admin_server = br-srv.${SEARCH_DOMAIN}
+        default_domain = ${SEARCH_DOMAIN}
+    }
+
+[domain_realm]
+    .${SEARCH_DOMAIN} = ${AD_REALM}
+    ${SEARCH_DOMAIN} = ${AD_REALM}
+KRB
 fi
+if grep -q "kdc = " /etc/krb5.conf 2>/dev/null; then
+    sed -i "s/kdc = .*/kdc = br-srv.${SEARCH_DOMAIN}/g; s/admin_server = .*/admin_server = br-srv.${SEARCH_DOMAIN}/g" /etc/krb5.conf 2>/dev/null || true
+fi
+
 CHRONY_CONF="/etc/chrony.conf"
 [ -f /etc/chrony/chrony.conf ] && CHRONY_CONF="/etc/chrony/chrony.conf"
 cat > "$CHRONY_CONF" <<CHR
@@ -1368,15 +1391,24 @@ rlog "4/7: ввод в домен ${SEARCH_DOMAIN}..."
 if net ads testjoin >>"$LOGF" 2>&1 || realm list 2>/dev/null | grep -qiE "${SEARCH_DOMAIN}|hq\.local"; then
     rlog "уже в домене"
 else
+    if command -v kinit >/dev/null 2>&1; then
+        printf '%s\n' "$AD_ADMIN_PASS" | kinit "Administrator@${AD_REALM}" >>"$LOGF" 2>&1 || true
+    fi
     if command -v system-auth >/dev/null 2>&1; then
         rlog "пробуем system-auth write ad..."
         system-auth write ad "${SEARCH_DOMAIN}" hq-cli "${AD_DOMAIN}" Administrator "${AD_ADMIN_PASS}" >>"$LOGF" 2>&1 || rlog "WARN: system-auth завершился с ошибкой"
     fi
     if ! net ads testjoin >>"$LOGF" 2>&1 && ! realm list 2>/dev/null | grep -qiE "${SEARCH_DOMAIN}|hq\.local"; then
         rlog "пробуем realm join..."
-        echo "$AD_ADMIN_PASS" | realm join -U Administrator --client-software=sssd "${SEARCH_DOMAIN}" >>"$LOGF" 2>&1 || rlog "WARN: realm join завершился с ошибкой"
+        printf '%s\n' "$AD_ADMIN_PASS" | realm join -U Administrator --client-software=sssd "${SEARCH_DOMAIN}" >>"$LOGF" 2>&1 || rlog "WARN: realm join завершился с ошибкой"
+    fi
+    if ! net ads testjoin >>"$LOGF" 2>&1 && ! realm list 2>/dev/null | grep -qiE "${SEARCH_DOMAIN}|hq\.local" && command -v adcli >/dev/null 2>&1; then
+        rlog "пробуем adcli join..."
+        printf '%s\n' "$AD_ADMIN_PASS" | adcli join --verbose --domain="${SEARCH_DOMAIN}" --domain-realm="${AD_REALM}" --login-user=Administrator --stdin-password >>"$LOGF" 2>&1 || rlog "WARN: adcli join завершился с ошибкой"
     fi
 fi
+systemctl enable --now sssd >>"$LOGF" 2>&1 || true
+systemctl restart sssd >>"$LOGF" 2>&1 || true
 realm permit --groups "$HQ_GROUP" >>"$LOGF" 2>&1 || true
 rlog "4/7 готово ($(( $(date +%s) - t3 ))s)"
 
@@ -1435,6 +1467,18 @@ apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout
     yandex-browser >>"$LOGF" 2>&1 || rlog "WARN: yandex-browser не установлен"
 rlog "7/7 готово ($(( $(date +%s) - t6 ))s), всего $(( $(date +%s) - t0 ))s"
 REMOTE_CLI_EOF
+
+        # Если NFS на HQ-CLI не смонтировался, пробуем ещё раз принудительно поднять экспорт на HQ-SRV и смонтировать на HQ-CLI
+        if ! ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
+            "awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts" >/dev/null 2>&1; then
+            cli_step "повторная проверка экспорта на $IP_HQ_SRV и монтирования на $IP_HQ_CLI..."
+            ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
+                "sudo bash -c 'mount -a 2>/dev/null || true; mkdir -p \"$NFS_EXPORT_DIR\" && chmod 777 \"$NFS_EXPORT_DIR\"; grep -q \"^$NFS_EXPORT_DIR \" /etc/exports 2>/dev/null || echo \"$NFS_EXPORT_DIR *(rw,no_root_squash,sync,no_subtree_check,insecure)\" >> /etc/exports; systemctl enable --now rpcbind nfs-server 2>/dev/null || true; exportfs -ra 2>/dev/null || true'" \
+                >>"$cli_log_local" 2>&1 || true
+            ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
+                "sudo bash -c 'mkdir -p \"$CLI_NFS_MOUNT\"; mount -t nfs -o vers=4,timeo=20,retrans=2 \"$IP_HQ_SRV:$NFS_EXPORT_DIR\" \"$CLI_NFS_MOUNT\" 2>/dev/null || mount -t nfs -o vers=3,timeo=20,retrans=2 \"$IP_HQ_SRV:$NFS_EXPORT_DIR\" \"$CLI_NFS_MOUNT\" 2>/dev/null || true'" \
+                >>"$cli_log_local" 2>&1 || true
+        fi
 
         local cli_out
         cli_out="$(ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
