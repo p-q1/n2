@@ -1,4 +1,6 @@
 #!/bin/bash
+# Модуль 2 — Демо 2027 (ALT Linux, Задания 1-11)
+# Запуск: source /путь/к/скрипту.sh
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     echo "Ошибка: запускайте скрипт через source, например: source $0"
@@ -763,6 +765,27 @@ EOF
         return 1
     }
 
+    reboot_all_machines() {
+        log "ПРИНУДИТЕЛЬНАЯ ПЕРЕЗАГРУЗКА ВСЕХ МАШИН..."
+        local targets=(
+            "$USER_HQ_SRV|$IP_HQ_SRV|$SSH_PORT_HQ_SRV|hq-srv"
+            "$USER_HQ_CLI|$IP_HQ_CLI|$SSH_PORT_HQ_CLI|hq-cli"
+            "$USER_HQ_RTR|$IP_HQ_RTR|$SSH_PORT_HQ_RTR|hq-rtr"
+            "$USER_BR_RTR|$IP_BR_RTR|$SSH_PORT_BR_RTR|br-rtr"
+            "$USER_BR_FW|$IP_BR_FW|$SSH_PORT_BR_FW|br-fw"
+            "$USER_ISP|$IP_ISP_EXT|$SSH_PORT_ISP|isp"
+        )
+        local entry u h p name
+        for entry in "${targets[@]}"; do
+            IFS='|' read -r u h p name <<< "$entry"
+            info_line "Перезагрузка $name ($h:$p)..."
+            ssh_key_only "$p" "$u@$h" "nohup sudo bash -c 'sleep 1; reboot -f || systemctl reboot -f' >/dev/null 2>&1 &" >/dev/null 2>&1 || true
+        done
+        sleep 2
+        info_line "Перезагрузка локального узла br-srv..."
+        reboot -f 2>/dev/null || systemctl reboot -f 2>/dev/null || true
+    }
+
     run_br_srv_orchestration() {
         clear
         echo "=== МОДУЛЬ 2: ЦЕНТРАЛЬНАЯ НАСТРОЙКА С BR-SRV (ЗАДАНИЯ 1-11) ==="
@@ -824,6 +847,7 @@ EOF
         ensure_remote_user_and_key "$USER_BR_RTR" "$IP_BR_RTR" "$SSH_PORT_BR_RTR" "$pub_key" "$ans_pub" || true
         ensure_remote_user_and_key "$USER_BR_FW" "$IP_BR_FW" "$SSH_PORT_BR_FW" "$pub_key" "$ans_pub" || true
 
+        # 1. Локальная настройка BR-SRV (Samba DC, Docker, chrony)
         log "ПОДКЛЮЧЕНИЕ BR-SRV (LOCAL)"
         local samba_ok="no" docker_ok="no" chrony_br_ok="no" br_reasons=() samba_reason=""
 
@@ -842,10 +866,13 @@ EOF
         systemctl enable --now docker 2>/dev/null || true
         systemctl restart docker 2>/dev/null || true
 
+        docker ps -a --format '{{.ID}} {{.Names}}' | awk '$2 ~ /testapp/ {print $1}' | xargs -r docker rm -f >/dev/null 2>&1 || true
+        docker rm -f testapp >/dev/null 2>&1 || true
+
         local found_compose="" found_tar_dir=""
         if [ -d "$ISO_MOUNT" ]; then
-            found_compose="$(find "$ISO_MOUNT" -maxdepth 3 \( -name 'compose.yaml' -o -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \) 2>/dev/null | head -n 1 || true)"
-            found_tar_dir="$(find "$ISO_MOUNT" -maxdepth 3 -name '*.tar' -exec dirname {} \; 2>/dev/null | head -n 1 || true)"
+            found_compose="$(find "$ISO_MOUNT" -maxdepth 4 \( -name 'compose.yaml' -o -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \) 2>/dev/null | head -n 1 || true)"
+            found_tar_dir="$(find "$ISO_MOUNT" -maxdepth 4 -name '*.tar' -exec dirname {} \; 2>/dev/null | head -n 1 || true)"
         fi
 
         if [ -n "${found_tar_dir:-}" ] && [ -d "$found_tar_dir" ]; then
@@ -865,28 +892,45 @@ EOF
 
         local comp_out="" comp_rc=1
         if [ -f /root/testapp/docker-compose.yml ]; then
-            comp_out="$(cd /root/testapp && docker compose -f docker-compose.yml -p testapp up -d --remove-orphans 2>&1)"
+            comp_out="$(cd /root/testapp && docker compose -f docker-compose.yml -p testapp up -d --force-recreate --remove-orphans 2>&1)"
             comp_rc=$?
-        elif docker image inspect testapp:latest >/dev/null 2>&1 || docker images --format '{{.Repository}}' | grep -q .; then
-            local first_img
-            first_img="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -v '<none>' | head -n 1 || true)"
-            if [ -n "${first_img:-}" ]; then
+            if [ "$comp_rc" -eq 0 ]; then
+                sleep 2
+                if docker ps --filter "name=testapp" --format '{{.Status}}' | grep -qiE 'restarting|exited|dead'; then
+                    docker compose -f /root/testapp/docker-compose.yml -p testapp down >/dev/null 2>&1 || true
+                    comp_rc=1
+                fi
+            fi
+        fi
+
+        if [ "$comp_rc" -ne 0 ]; then
+            local target_img=""
+            if docker image inspect testapp:latest >/dev/null 2>&1; then
+                target_img="testapp:latest"
+            else
+                target_img="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -v '<none>' | head -n 1 || true)"
+            fi
+            if [ -n "${target_img:-}" ]; then
                 docker rm -f testapp >/dev/null 2>&1 || true
-                comp_out="$(docker run -d --name testapp -p 8081:80 --restart unless-stopped "$first_img" 2>&1)"
+                comp_out="$(docker run -d --name testapp -p 8081:80 --restart unless-stopped "$target_img" 2>&1)"
                 comp_rc=$?
+                sleep 2
+                if [ "$comp_rc" -eq 0 ] && docker ps --filter "name=testapp" --format '{{.Status}}' | grep -qiE 'restarting|exited|dead'; then
+                    docker rm -f testapp >/dev/null 2>&1 || true
+                    comp_out="$(docker run -d --name testapp -p 8081:8080 --restart unless-stopped "$target_img" 2>&1)"
+                    comp_rc=$?
+                fi
             else
                 comp_out="нет compose.yaml и локальных образов docker"
             fi
-        else
-            comp_out="compose.yaml в $ISO_MOUNT не найден"
         fi
 
-        if [ "$comp_rc" -eq 0 ]; then
+        if [ "$comp_rc" -eq 0 ] && docker ps --filter "name=testapp" --format '{{.Names}}' | grep -q "testapp"; then
             docker_ok="yes"
         else
             local c_err
             c_err="$(printf '%s\n' "$comp_out" | tail -n 1)"
-            br_reasons+=("docker: ${c_err:-compose up не прошёл}")
+            br_reasons+=("docker: ${c_err:-контейнер testapp не запущен}")
         fi
 
         local br_chrony="/etc/chrony.conf"
@@ -909,6 +953,7 @@ EOF
         [ "${#br_reasons[@]}" -gt 0 ] && br_reason_str="$(printf '%s; ' "${br_reasons[@]}")" && br_reason_str="${br_reason_str%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV (LOCAL)" "$br_reason_str" "samba - $samba_ok" "docker - $docker_ok" "chrony - $chrony_br_ok"
 
+        # 2. BR-SRV -> ISP (Chrony stratum + Nginx reverse proxy + Basic Auth)
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> ISP"
         local isp_ping="no" isp_chrony="no" isp_ipt="no" isp_nginx="no" isp_reasons=()
         ping -c 1 -W 2 "$IP_ISP_EXT" >/dev/null 2>&1 && isp_ping="yes" || isp_reasons+=("нет ping до $IP_ISP_EXT")
@@ -998,6 +1043,7 @@ REMOTE_ISP_EOF
         [ "${#isp_reasons[@]}" -gt 0 ] && isp_r="$(printf '%s; ' "${isp_reasons[@]}")" && isp_r="${isp_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> ISP" "$isp_r" "chrony - $isp_chrony" "nginx - $isp_nginx" "ping - $isp_ping" "iptables - $isp_ipt"
 
+        # 3. BR-SRV -> HQ-RTR
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-RTR"
         local hqrtr_ping="no" hqrtr_chrony="no" hqrtr_dnat="no" hqrtr_reasons=()
         ping -c 1 -W 2 "$IP_HQ_RTR" >/dev/null 2>&1 && hqrtr_ping="yes" || hqrtr_reasons+=("нет ping до $IP_HQ_RTR")
@@ -1047,6 +1093,7 @@ EOF
         [ "${#hqrtr_reasons[@]}" -gt 0 ] && hqrtr_r="$(printf '%s; ' "${hqrtr_reasons[@]}")" && hqrtr_r="${hqrtr_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-RTR" "$hqrtr_r" "chrony - $hqrtr_chrony" "ping - $hqrtr_ping" "dnat - $hqrtr_dnat"
 
+        # 4. BR-SRV -> BR-RTR
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> BR-RTR"
         local brrtr_ping="no" brrtr_chrony="no" brrtr_dnat="no" brrtr_reasons=()
         ping -c 1 -W 2 "$IP_BR_RTR" >/dev/null 2>&1 && brrtr_ping="yes" || brrtr_reasons+=("нет ping до $IP_BR_RTR")
@@ -1096,6 +1143,7 @@ EOF
         [ "${#brrtr_reasons[@]}" -gt 0 ] && brrtr_r="$(printf '%s; ' "${brrtr_reasons[@]}")" && brrtr_r="${brrtr_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> BR-RTR" "$brrtr_r" "chrony - $brrtr_chrony" "ping - $brrtr_ping" "dnat - $brrtr_dnat"
 
+        # 5. BR-SRV -> HQ-SRV (chrony + DNS SRV + NFS + WEB/DB)
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV"
         local hqsrv_ping="no" hqsrv_nfs="no" hqsrv_web="no" hqsrv_chrony="no" hqsrv_reasons=()
         ping -c 1 -W 2 "$IP_HQ_SRV" >/dev/null 2>&1 && hqsrv_ping="yes" || hqsrv_reasons+=("нет ping до $IP_HQ_SRV")
@@ -1151,6 +1199,8 @@ HQ_CLI_NET="$3"
 mount -a >/dev/null 2>&1 || true
 mkdir -p "$RAID_MOUNT" "$NFS_EXPORT_DIR"
 chmod 777 "$NFS_EXPORT_DIR"
+[ -f "$NFS_EXPORT_DIR/README.txt" ] || echo "NFS share active" > "$NFS_EXPORT_DIR/README.txt" 2>/dev/null || true
+chmod 0666 "$NFS_EXPORT_DIR/README.txt" 2>/dev/null || true
 
 if ! command -v exportfs >/dev/null 2>&1; then
     apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 update -y >/dev/null 2>&1 || true
@@ -1214,17 +1264,24 @@ apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout
     apache2 apache2-mod_php8.3 php8.3-mysqlnd-mysqli mariadb-server 2>/dev/null || \
 apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y \
     httpd2 mariadb-server php8.2 php8.2-mysql 2>/dev/null || true
-systemctl enable --now mariadb >/dev/null 2>&1 || true
-systemctl enable --now httpd2 >/dev/null 2>&1 || systemctl enable --now apache2 >/dev/null 2>&1 || true
 
-for _ in {1..3}; do
-    mariadb-admin ping >/dev/null 2>&1 && break
+if [ ! -d /var/lib/mysql/mysql ]; then
+    mysql_install_db --user=mysql >/dev/null 2>&1 || mariadb-install-db --user=mysql >/dev/null 2>&1 || true
+fi
+
+systemctl enable --now mariadb >/dev/null 2>&1 || systemctl enable --now mysqld >/dev/null 2>&1 || true
+systemctl restart mariadb >/dev/null 2>&1 || systemctl restart mysqld >/dev/null 2>&1 || true
+
+for _ in {1..6}; do
+    mariadb-admin ping >/dev/null 2>&1 || mysqladmin ping >/dev/null 2>&1 && break
     sleep 1
 done
 
 mariadb -e "CREATE DATABASE IF NOT EXISTS ${WEB_DB_NAME};" 2>/dev/null || true
 mariadb -e "CREATE USER IF NOT EXISTS '${WEB_DB_USER}'@'%' IDENTIFIED BY '${WEB_DB_PASS}';" 2>/dev/null || true
 mariadb -e "CREATE USER IF NOT EXISTS '${WEB_DB_USER}'@'localhost' IDENTIFIED BY '${WEB_DB_PASS}';" 2>/dev/null || true
+mariadb -e "ALTER USER '${WEB_DB_USER}'@'%' IDENTIFIED BY '${WEB_DB_PASS}';" 2>/dev/null || true
+mariadb -e "ALTER USER '${WEB_DB_USER}'@'localhost' IDENTIFIED BY '${WEB_DB_PASS}';" 2>/dev/null || true
 mariadb -e "GRANT ALL PRIVILEGES ON ${WEB_DB_NAME}.* TO '${WEB_DB_USER}'@'%';" 2>/dev/null || true
 mariadb -e "GRANT ALL PRIVILEGES ON ${WEB_DB_NAME}.* TO '${WEB_DB_USER}'@'localhost';" 2>/dev/null || true
 mariadb -e "FLUSH PRIVILEGES;" 2>/dev/null || true
@@ -1241,6 +1298,7 @@ if [ -d /tmp/web_src ]; then
 fi
 
 if [ ! -f /var/www/html/index.php ]; then
+    rm -f /var/www/html/index.html 2>/dev/null || true
     cat > /var/www/html/index.php <<PHP
 <?php
 \$db_host = "localhost";
@@ -1263,10 +1321,12 @@ fi
 chmod 0644 /var/www/html/index.php 2>/dev/null || true
 
 if [ -d /var/www/httpd2/htdocs ]; then
+    rm -f /var/www/httpd2/htdocs/index.html 2>/dev/null || true
     cp -f /var/www/html/index.php /var/www/httpd2/htdocs/ 2>/dev/null || true
     [ -f /var/www/html/logo.png ] && cp -f /var/www/html/logo.png /var/www/httpd2/htdocs/ 2>/dev/null || true
 fi
 
+systemctl enable --now httpd2 >/dev/null 2>&1 || systemctl enable --now apache2 >/dev/null 2>&1 || true
 systemctl restart httpd2 >/dev/null 2>&1 || systemctl restart apache2 >/dev/null 2>&1 || true
 REMOTE_WEB_SRV
             local web_out
@@ -1280,6 +1340,7 @@ REMOTE_WEB_SRV
         [ "${#hqsrv_reasons[@]}" -gt 0 ] && hqsrv_r="$(printf '%s; ' "${hqsrv_reasons[@]}")" && hqsrv_r="${hqsrv_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-SRV" "$hqsrv_r" "nfs - $hqsrv_nfs" "web - $hqsrv_web" "chrony - $hqsrv_chrony" "ping - $hqsrv_ping"
 
+        # 6. BR-SRV -> HQ-CLI (без записи логов на диск)
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-CLI"
         local cli_ping="no" cli_ad="no" cli_nfs="no" cli_browser="no" cli_chrony="no" cli_reasons=()
 
@@ -1555,6 +1616,7 @@ REMOTE_CLI_EOF
         [ "${#cli_reasons[@]}" -gt 0 ] && cli_r="$(printf '%s; ' "${cli_reasons[@]}")" && cli_r="${cli_r%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> HQ-CLI" "$cli_r" "domain - $cli_ad" "nfs - $cli_nfs" "browser - $cli_browser" "chrony - $cli_chrony" "ping - $cli_ping"
 
+        # 7. Ansible на BR-SRV
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> ANSIBLE (/etc/ansible)"
         apt-get $APT_OPTS install -y ansible >/dev/null 2>&1 || true
         mkdir -p /etc/ansible
@@ -1591,8 +1653,10 @@ EOF
         fi
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> ANSIBLE" "$ans_reason" "inventory - yes" "ping - $ans_ok"
 
+        # 8. Финальная очистка и наполнение истории команд + принудительная перезагрузка всех машин
         save_history_clean "br-srv"
-        log "Готово (без принудительной перезагрузки)."
+        log "Готово. Отправляем все машины в принудительную перезагрузку..."
+        reboot_all_machines
     }
 
     local ROLE
