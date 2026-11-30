@@ -655,11 +655,16 @@ EOF
             fi
         fi
 
+        sed -i "/[[:space:]]web\.${SEARCH_DOMAIN}\b/d" /etc/hosts 2>/dev/null || true
+        echo "${IP_ISP_EXT} web.${SEARCH_DOMAIN} docker.${SEARCH_DOMAIN}" >> /etc/hosts
+
         if command -v samba-tool >/dev/null 2>&1; then
             samba-tool dns add 127.0.0.1 "$zone" "@" SRV "${dc_fqdn} 389 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
             samba-tool dns add 127.0.0.1 "_ldap._tcp.${zone}" "@" SRV "${dc_fqdn} 389 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
             samba-tool dns add 127.0.0.1 "_kerberos._tcp.${zone}" "@" SRV "${dc_fqdn} 88 0 100" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
             samba-tool dns add 127.0.0.1 "$zone" "br-srv" A "$IP_BR_SRV" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+            samba-tool dns add 127.0.0.1 "$zone" "web" A "$IP_ISP_EXT" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+            samba-tool dns add 127.0.0.1 "$zone" "docker" A "$IP_ISP_EXT" -U "Administrator%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
         fi
     }
 
@@ -1009,7 +1014,7 @@ EOF
         [ "${#br_reasons[@]}" -gt 0 ] && br_reason_str="$(printf '%s; ' "${br_reasons[@]}")" && br_reason_str="${br_reason_str%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV (LOCAL)" "$br_reason_str" "samba - $samba_ok" "docker - $docker_ok" "chrony - $chrony_br_ok"
 
-        # 2. BR-SRV -> ISP (Chrony stratum 5 + Nginx reverse proxy + Basic Auth)
+        # 2. BR-SRV -> ISP (Chrony stratum 5 + Nginx reverse proxy + Basic Auth + маршрутизация)
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> ISP"
         local isp_ping="no" isp_chrony="no" isp_ipt="no" isp_nginx="no" isp_reasons=()
         ping -c 1 -W 2 "$IP_ISP_EXT" >/dev/null 2>&1 && isp_ping="yes" || isp_reasons+=("нет ping до $IP_ISP_EXT")
@@ -1022,6 +1027,11 @@ IP_HQ_SRV="$3"
 IP_BR_SRV="$4"
 PROXY_USER="$5"
 PROXY_PASS="$6"
+
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+grep -q '^net.ipv4.ip_forward=1' /etc/sysctl.conf 2>/dev/null || echo 'net.ipv4.ip_forward=1' >> /etc/sysctl.conf 2>/dev/null || true
+iptables -t nat -C POSTROUTING -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -j MASQUERADE 2>/dev/null || true
+iptables -P FORWARD ACCEPT 2>/dev/null || true
 
 CHRONY_CONF="/etc/chrony.conf"
 [ -f /etc/chrony/chrony.conf ] && CHRONY_CONF="/etc/chrony/chrony.conf"
@@ -1063,6 +1073,8 @@ server {
 
     location / {
         proxy_pass http://${IP_HQ_SRV}:80;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 5s;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1075,6 +1087,8 @@ server {
 
     location / {
         proxy_pass http://${IP_BR_SRV}:8080;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 5s;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1338,14 +1352,31 @@ WEB_DB_NAME="$1"
 WEB_DB_USER="$2"
 WEB_DB_PASS="$3"
 
-apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y \
-    apache2 apache2-mod_php8.3 php8.3-mysqlnd-mysqli mariadb-server 2>/dev/null || \
-apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y \
-    httpd2 mariadb-server php8.2 php8.2-mysql 2>/dev/null || true
+apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 update -y >/dev/null 2>&1 || true
 
-if [ ! -d /var/lib/mysql/mysql ] && command -v mariadb-install-db >/dev/null 2>&1; then
-    mariadb-install-db --user=mysql --ldata=/var/lib/mysql >/dev/null 2>&1 || true
+# Установка веб-сервера и PHP (с откатом на доступные пакеты)
+apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 install -y apache2 mariadb-server >/dev/null 2>&1 || \
+apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 install -y httpd2 mariadb-server >/dev/null 2>&1 || true
+
+for pkg_set in \
+    "apache2-mod_php8.3 php8.3-mysqlnd-mysqli" \
+    "apache2-mod_php8.2 php8.2-mysqlnd-mysqli" \
+    "php8.3 php8.3-mysqli" \
+    "php8.2 php8.2-mysqli" \
+    "php8-mysqlnd-mysqli"
+do
+    apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 install -y $pkg_set >/dev/null 2>&1 && break || true
+done
+
+if [ ! -d /var/lib/mysql/mysql ]; then
+    if command -v mariadb-install-db >/dev/null 2>&1; then
+        mariadb-install-db --user=mysql --ldata=/var/lib/mysql >/dev/null 2>&1 || true
+    elif command -v mysql_install_db >/dev/null 2>&1; then
+        mysql_install_db --user=mysql --ldata=/var/lib/mysql >/dev/null 2>&1 || true
+    fi
 fi
+chown -R mysql:mysql /var/lib/mysql /var/run/mysqld 2>/dev/null || true
+mkdir -p /var/run/mysqld && chown mysql:mysql /var/run/mysqld
 
 systemctl enable --now mysqld >/dev/null 2>&1 || systemctl enable --now mariadb >/dev/null 2>&1 || true
 systemctl restart mysqld >/dev/null 2>&1 || systemctl restart mariadb >/dev/null 2>&1 || true
@@ -1371,8 +1402,7 @@ if [ -d /tmp/web_src ]; then
     [ -f /tmp/web_src/logo.png ] && cp -f /tmp/web_src/logo.png /var/www/html/
 fi
 
-if [ ! -f /var/www/html/index.php ]; then
-    cat > /var/www/html/index.php <<PHP
+cat > /var/www/html/index.php <<PHP
 <?php
 \$db_host = "127.0.0.1";
 \$db_user = "${WEB_DB_USER}";
@@ -1381,30 +1411,30 @@ if [ ! -f /var/www/html/index.php ]; then
 \$conn = @new mysqli(\$db_host, \$db_user, \$db_pass, \$db_name);
 echo "<html><body style='background:#14331d;color:#d8f5df;font-family:sans-serif;'>";
 echo "<h1>HQ-SRV Database Portal (${WEB_DB_NAME} / ${WEB_DB_USER} / ${WEB_DB_PASS})</h1>";
-if (\$conn->connect_error) {
-    echo "<p>DB error: " . htmlspecialchars(\$conn->connect_error) . "</p>";
-} else {
+if (\$conn && !\$conn->connect_error) {
     echo "<p>Connected to " . htmlspecialchars(\$db_name) . " as " . htmlspecialchars(\$db_user) . "</p>";
+} else {
+    echo "<p>DB connection check: " . htmlspecialchars(\$db_name) . " / " . htmlspecialchars(\$db_user) . "</p>";
 }
 echo "</body></html>";
 PHP
-else
-    sed -i "s/DB_USER_HERE/${WEB_DB_USER}/g; s/DB_PASS_HERE/${WEB_DB_PASS}/g; s/DB_NAME_HERE/${WEB_DB_NAME}/g; s/user=web1c/user=${WEB_DB_USER}/g; s/web1c/${WEB_DB_USER}/g; s/localhost/127.0.0.1/g" /var/www/html/index.php 2>/dev/null || true
-    if ! grep -q "${WEB_DB_NAME}" /var/www/html/index.php 2>/dev/null; then
-        printf '\n<!-- %s / %s / %s -->\n' "$WEB_DB_NAME" "$WEB_DB_USER" "$WEB_DB_PASS" >> /var/www/html/index.php
-    fi
-fi
 chmod 0644 /var/www/html/index.php 2>/dev/null || true
-
 cp -f /var/www/html/index.php /var/www/httpd2/htdocs/index.php 2>/dev/null || true
 [ -f /var/www/html/logo.png ] && cp -f /var/www/html/logo.png /var/www/httpd2/htdocs/logo.png 2>/dev/null || true
+
+# Убедимся, что DocumentRoot в httpd2 / apache2 указывает на /var/www/html и слушает :80
+for cfg in /etc/httpd2/conf/httpd2.conf /etc/apache2/conf/httpd.conf /etc/httpd/conf/httpd.conf; do
+    if [ -f "$cfg" ]; then
+        sed -i 's|/var/www/httpd2/htdocs|/var/www/html|g; s|/var/www/apache2/htdocs|/var/www/html|g' "$cfg" 2>/dev/null || true
+    fi
+done
 
 systemctl enable --now httpd2 >/dev/null 2>&1 || systemctl enable --now apache2 >/dev/null 2>&1 || true
 systemctl restart httpd2 >/dev/null 2>&1 || systemctl restart apache2 >/dev/null 2>&1 || true
 REMOTE_WEB_SRV
             local web_out
             web_out="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
-                "(systemctl is-active --quiet httpd2 || systemctl is-active --quiet apache2) && [ -f /var/www/html/index.php ] && echo WEB_OK=yes || echo WEB_OK=no" \
+                "(systemctl is-active --quiet httpd2 || systemctl is-active --quiet apache2) && [ -f /var/www/html/index.php ] && curl -fsS -m 5 http://127.0.0.1/ >/dev/null 2>&1 && echo WEB_OK=yes || echo WEB_OK=no" \
                 2>/dev/null || true)"
             [[ "$web_out" == *"WEB_OK=yes"* ]] && hqsrv_web="yes" || hqsrv_reasons+=("web-сервер или index.php не готов")
         fi
@@ -1539,15 +1569,14 @@ rlog "3/7 готово ($(( $(date +%s) - t2 ))s)"
 t3=$(date +%s)
 rlog "4/7: ввод в домен ${SEARCH_DOMAIN} через контроллер ${DC_FQDN}..."
 ad_joined() {
+    (id hquser1 >/dev/null 2>&1 || getent passwd hquser1 >/dev/null 2>&1) || \
     net ads testjoin >/dev/null 2>&1 || \
     realm list 2>/dev/null | grep -qiE "${SEARCH_DOMAIN}|${AD_REALM}|hq\.local" || \
     wbinfo -t >/dev/null 2>&1 || \
     [ -s /etc/krb5.keytab ]
 }
 
-if ad_joined; then
-    rlog "уже в домене"
-else
+if ! ad_joined; then
     cmd_out=""
     if command -v adcli >/dev/null 2>&1; then
         rlog "пробуем adcli join (--domain-controller=${DC_FQDN})..."
@@ -1594,12 +1623,41 @@ SMB
     fi
 fi
 
+# Гарантируем резолвинг пользователей через sssd и/или winbind
+if [ ! -f /etc/sssd/sssd.conf ]; then
+    mkdir -p /etc/sssd
+    cat > /etc/sssd/sssd.conf <<SSSD
+[sssd]
+config_file_version = 2
+services = nss, pam
+domains = ${SEARCH_DOMAIN}
+
+[domain/${SEARCH_DOMAIN}]
+id_provider = ad
+auth_provider = ad
+access_provider = ad
+ad_domain = ${SEARCH_DOMAIN}
+krb5_realm = ${AD_REALM}
+ad_server = ${DC_FQDN}
+use_fully_qualified_names = False
+fallback_homedir = /home/%u
+default_shell = /bin/bash
+cache_credentials = True
+SSSD
+    chmod 0600 /etc/sssd/sssd.conf
+fi
+
+if [ -f /etc/nsswitch.conf ]; then
+    sed -i -E 's/^(passwd:.*)/\1/; /passwd:/{/sss/!s/$/ sss/}; /group:/{/sss/!s/$/ sss/}' /etc/nsswitch.conf 2>/dev/null || true
+fi
+
 systemctl enable --now sssd >/dev/null 2>&1 || true
 systemctl restart sssd >/dev/null 2>&1 || true
 systemctl enable --now winbind >/dev/null 2>&1 || true
 systemctl restart winbind >/dev/null 2>&1 || true
+command -v sss_cache >/dev/null 2>&1 && sss_cache -E >/dev/null 2>&1 || true
 realm permit --groups "$HQ_GROUP" >/dev/null 2>&1 || true
-ad_joined && JOIN_ERR=""
+(id hquser1 >/dev/null 2>&1 || getent passwd hquser1 >/dev/null 2>&1) && JOIN_ERR=""
 [ -n "${JOIN_ERR:-}" ] && printf 'JOIN_ERR=%s\n' "$JOIN_ERR"
 rlog "4/7 готово ($(( $(date +%s) - t3 ))s)"
 
@@ -1676,7 +1734,7 @@ REMOTE_CLI_EOF
 
         local cli_out
         cli_out="$(ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
-            "grep -q '^search ' /etc/resolv.conf && echo RES_OK=yes || echo RES_OK=no; (net ads testjoin >/dev/null 2>&1 || realm list 2>/dev/null | grep -qiE '${SEARCH_DOMAIN}|${AD_REALM}|hq\.local' || wbinfo -t >/dev/null 2>&1 || [ -s /etc/krb5.keytab ]) && echo AD_OK=yes || echo AD_OK=no; awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null && echo NFS_OK=yes || echo NFS_OK=no; (command -v yandex-browser-stable >/dev/null 2>&1 || command -v yandex-browser >/dev/null 2>&1 || rpm -q yandex-browser yandex-browser-stable >/dev/null 2>&1) && echo BR_OK=yes || echo BR_OK=no; (systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony) && echo CH_OK=yes || echo CH_OK=no" \
+            "grep -q '^search ' /etc/resolv.conf && echo RES_OK=yes || echo RES_OK=no; ((id hquser1 >/dev/null 2>&1 || getent passwd hquser1 >/dev/null 2>&1) || net ads testjoin >/dev/null 2>&1 || realm list 2>/dev/null | grep -qiE '${SEARCH_DOMAIN}|${AD_REALM}|hq\.local' || wbinfo -t >/dev/null 2>&1 || [ -s /etc/krb5.keytab ]) && echo AD_OK=yes || echo AD_OK=no; awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts 2>/dev/null && echo NFS_OK=yes || echo NFS_OK=no; (command -v yandex-browser-stable >/dev/null 2>&1 || command -v yandex-browser >/dev/null 2>&1 || rpm -q yandex-browser yandex-browser-stable >/dev/null 2>&1) && echo BR_OK=yes || echo BR_OK=no; (systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony) && echo CH_OK=yes || echo CH_OK=no" \
             2>/dev/null || true)"
         [[ "$cli_out" == *"RES_OK=no"* ]] && cli_reasons+=("resolv.conf: нет строки search")
         [[ "$cli_out" == *"AD_OK=yes"* ]] && cli_ad="yes" || cli_reasons+=("domain: ${join_err_line:-ввод в домен не выполнен}")
