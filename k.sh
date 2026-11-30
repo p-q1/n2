@@ -794,17 +794,44 @@ EOF
         return 1
     }
 
-    trigger_remote_reboot() {
+    send_reboot_to_host() {
         local u="$1" h="$2" p="$3" name="$4"
-        local reb_cmd
-        reb_cmd="sudo -n sh -c 'setsid sh -c \"sleep 1; systemctl --force --force reboot || reboot -f || echo b > /proc/sysrq-trigger\" >/dev/null 2>&1 < /dev/null &' >/dev/null 2>&1 || true"
-        ssh_key_only "$p" "$u@$h" "$reb_cmd" >/dev/null 2>&1 || true
-        if command -v sshpass >/dev/null 2>&1; then
-            sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o NumberOfPasswordPrompts=1 -o ConnectTimeout=3 -o ConnectionAttempts=1 \
-                -p "$p" "${u}@${h}" "$reb_cmd" >/dev/null 2>&1 || true
+        local inner_script
+        inner_script='(sleep 2; systemctl --force --force reboot || reboot -f || /sbin/reboot -f || echo b > /proc/sysrq-trigger) </dev/null >/dev/null 2>&1 &'
+        local remote_cmd
+        remote_cmd="if sudo -n true >/dev/null 2>&1; then
+            sudo -n sh -c 'setsid sh -c \"(sleep 2; systemctl --force --force reboot || reboot -f || /sbin/reboot -f || echo b > /proc/sysrq-trigger)\" </dev/null >/dev/null 2>&1 &'
+            echo REBOOT_SENT=key_sudo
+        elif printf '%s\n' '${SSH_PASS}' | sudo -S -p '' true >/dev/null 2>&1; then
+            printf '%s\n' '${SSH_PASS}' | sudo -S -p '' sh -c 'setsid sh -c \"(sleep 2; systemctl --force --force reboot || reboot -f || /sbin/reboot -f || echo b > /proc/sysrq-trigger)\" </dev/null >/dev/null 2>&1 &'
+            echo REBOOT_SENT=pass_sudo
+        else
+            echo REBOOT_SENT=no_sudo
+        fi"
+
+        if ! wait_tcp_port "$h" "$p" 3; then
+            info_line "$name ($h:$p): порт недоступен — ребут не отправлен"
+            return 1
         fi
-        info_line "Команда перезагрузки отправлена на $name ($h:$p)"
+
+        local out=""
+        out="$(ssh_key_only "$p" "$u@$h" "$remote_cmd" 2>/dev/null || true)"
+        if [ -z "$out" ] && command -v sshpass >/dev/null 2>&1; then
+            out="$(sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o NumberOfPasswordPrompts=1 -o ConnectTimeout=4 -o ConnectionAttempts=1 \
+                -p "$p" "${u}@${h}" "$remote_cmd" 2>/dev/null || true)"
+        fi
+
+        case "$out" in
+            *REBOOT_SENT=key_sudo*|*REBOOT_SENT=pass_sudo*)
+                info_line "$name ($h:$p): команда перезагрузки принята (${out##*REBOOT_SENT=})"
+                return 0
+                ;;
+            *)
+                info_line "$name ($h:$p): не удалось отправить перезагрузку (нет SSH или прав sudo)"
+                return 1
+                ;;
+        esac
     }
 
     reboot_all_machines() {
@@ -817,22 +844,17 @@ EOF
             "$USER_BR_FW|$IP_BR_FW|$SSH_PORT_BR_FW|br-fw"
             "$USER_ISP|$IP_ISP_EXT|$SSH_PORT_ISP|isp"
         )
-        local pids=() entry u h p name
+        local entry u h p name
         for entry in "${targets[@]}"; do
             IFS='|' read -r u h p name <<< "$entry"
-            trigger_remote_reboot "$u" "$h" "$p" "$name" &
-            pids+=("$!")
+            send_reboot_to_host "$u" "$h" "$p" "$name" || true
         done
 
-        local pid
-        for pid in "${pids[@]}"; do
-            wait "$pid" 2>/dev/null || true
-        done
-
-        sleep 2
+        sleep 3
         info_line "Перезагрузка локального узла br-srv..."
-        setsid bash -c 'sleep 1; systemctl --force --force reboot || reboot -f || echo b > /proc/sysrq-trigger' >/dev/null 2>&1 < /dev/null &
-        systemctl --force --force reboot 2>/dev/null || reboot -f 2>/dev/null || echo b > /proc/sysrq-trigger 2>/dev/null || true
+        setsid sh -c '(sleep 1; systemctl --force --force reboot || reboot -f || /sbin/reboot -f || echo b > /proc/sysrq-trigger)' </dev/null >/dev/null 2>&1 &
+        sleep 1
+        systemctl --force --force reboot 2>/dev/null || reboot -f 2>/dev/null || /sbin/reboot -f 2>/dev/null || echo b > /proc/sysrq-trigger 2>/dev/null || true
     }
 
     run_br_srv_orchestration() {
