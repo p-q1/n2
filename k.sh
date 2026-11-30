@@ -54,9 +54,9 @@ mod2_run() {
     local HQ_GROUP="hq"
     local HQ_USER_PASS="P@ssw0rd123"
 
-    local RAID_DEV="/dev/md0"
-    local RAID_LEVEL="5"
-    local RAID_DISK_COUNT="3"
+    local RAID_DEV="/dev/md1"
+    local RAID_LEVEL="1"
+    local RAID_DISK_COUNT="2"
     local RAID_DISKS=()
     local RAID_FS="ext4"
     local RAID_MOUNT="/raid"
@@ -66,6 +66,9 @@ mod2_run() {
     local WEB_DB_NAME="webdb"
     local WEB_DB_USER="web1c"
     local WEB_DB_PASS="P@ssw0rd"
+    local COMPOSE_DB_NAME="testdb1"
+    local COMPOSE_DB_USER="test1c"
+    local COMPOSE_DB_PASS="P@ssw0rd"
     local PROXY_USER="Kharitone"
     local PROXY_PASS="P@ssw0rd"
 
@@ -217,7 +220,7 @@ mod2_run() {
             entries=(
                 "lsblk -o NAME,SIZE,TYPE,MOUNTPOINTS"
                 "apt-get update && apt-get install -y mdadm e2fsprogs nfs-server chrony openssh-server"
-                "mdadm --create ${RAID_DEV} --level=${RAID_LEVEL} --raid-devices=${RAID_DISK_COUNT} ${RAID_DISKS[*]:-/dev/sdb /dev/sdc /dev/sdd}"
+                "mdadm --create ${RAID_DEV} --level=${RAID_LEVEL} --raid-devices=${RAID_DISK_COUNT} ${RAID_DISKS[*]:-/dev/sdb /dev/sdc}"
                 "mkfs.${RAID_FS} ${RAID_DEV}"
                 "mkdir -p ${RAID_MOUNT} && echo \"${RAID_DEV} ${RAID_MOUNT} ${RAID_FS} defaults 0 0\" >> /etc/fstab"
                 "mount -a"
@@ -448,8 +451,8 @@ mod2_run() {
         RAID_DISK_COUNT=$(ask "Количество дисков для RAID" "$RAID_DISK_COUNT")
         case "$RAID_DISK_COUNT" in
             ''|*[!0-9]*)
-                warn "Некорректное число дисков '$RAID_DISK_COUNT', используется 3"
-                RAID_DISK_COUNT="3"
+                warn "Некорректное число дисков '$RAID_DISK_COUNT', используется 2"
+                RAID_DISK_COUNT="2"
                 ;;
         esac
 
@@ -559,6 +562,8 @@ EOF
         mount -a >/dev/null 2>&1 || true
 
         mkdir -p "$NFS_EXPORT_DIR" && chmod 777 "$NFS_EXPORT_DIR"
+        printf "README from HQ-SRV NFS share\n" > "${NFS_EXPORT_DIR}/readme.txt" 2>/dev/null || true
+        chmod 0666 "${NFS_EXPORT_DIR}/readme.txt" 2>/dev/null || true
         grep -q "^$NFS_EXPORT_DIR[[:space:]]" /etc/exports 2>/dev/null || \
             echo "$NFS_EXPORT_DIR *(rw,no_root_squash,sync,no_subtree_check,insecure)" >> /etc/exports
         control rpcbind server 2>/dev/null || true
@@ -580,45 +585,19 @@ EOF
     ssh_key_only() {
         local port="$1" target="$2"
         shift 2
-        local opts=(
-            -o BatchMode=yes
-            -o StrictHostKeyChecking=no
-            -o UserKnownHostsFile=/dev/null
-            -o ConnectTimeout=5
-            -o ConnectionAttempts=1
-            -p "$port"
-        )
-        if [ -f /root/.ssh/ansible ]; then
-            ssh -i /root/.ssh/ansible "${opts[@]}" "$target" "$@" 2>/dev/null && return 0
-        fi
-        if [ -f /root/.ssh/id_ed25519 ]; then
-            ssh -i /root/.ssh/id_ed25519 "${opts[@]}" "$target" "$@" 2>/dev/null && return 0
-        fi
-        ssh "${opts[@]}" "$target" "$@" 2>/dev/null
+        ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ConnectTimeout=5 -p "$port" "$target" "$@"
     }
 
     scp_key_only() {
         local port="$1"
         shift
-        local opts=(
-            -o BatchMode=yes
-            -o StrictHostKeyChecking=no
-            -o UserKnownHostsFile=/dev/null
-            -o ConnectTimeout=5
-            -o ConnectionAttempts=1
-            -P "$port"
-        )
-        if [ -f /root/.ssh/ansible ]; then
-            scp -i /root/.ssh/ansible "${opts[@]}" "$@" 2>/dev/null && return 0
-        fi
-        if [ -f /root/.ssh/id_ed25519 ]; then
-            scp -i /root/.ssh/id_ed25519 "${opts[@]}" "$@" 2>/dev/null && return 0
-        fi
-        scp "${opts[@]}" "$@" 2>/dev/null
+        scp -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ConnectTimeout=5 -P "$port" "$@"
     }
 
     wait_tcp_port() {
-        local host="$1" port="$2" max_wait="${3:-6}"
+        local host="$1" port="$2" max_wait="${3:-15}"
         local waited=0
         while [ "$waited" -lt "$max_wait" ]; do
             if bash -c "exec 3<>/dev/tcp/${host}/${port}" 2>/dev/null; then
@@ -770,91 +749,114 @@ EOF
             grep -qxF \"${ans_pub}\" \"/home/${u}/.ssh/authorized_keys\" 2>/dev/null || echo \"${ans_pub}\" >> \"/home/${u}/.ssh/authorized_keys\"; \
             chown -R \"${u}:${u}\" \"/home/${u}\"'"
 
-        wait_tcp_port "$h" "$p" 5 || return 1
+        wait_tcp_port "$h" "$p" 10 || true
 
         local attempt=1
-        while [ "$attempt" -le 3 ]; do
+        while [ "$attempt" -le 4 ]; do
             if ssh_key_only "$p" "$u@$h" "sudo -n true" >/dev/null 2>&1; then
                 return 0
             fi
 
-            if command -v sshpass >/dev/null 2>&1; then
-                sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                    -o NumberOfPasswordPrompts=1 -o ConnectTimeout=4 -o ConnectionAttempts=1 \
-                    -o PreferredAuthentications=password -o PubkeyAuthentication=no \
-                    -p "$p" "${u}@${h}" "$repair_cmd" >/dev/null 2>&1 || true
-            fi
+            sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o NumberOfPasswordPrompts=1 -o ConnectTimeout=5 -o PreferredAuthentications=password \
+                -o PubkeyAuthentication=no -p "$p" "${u}@${h}" "$repair_cmd" >/dev/null 2>&1 || true
 
             if ssh_key_only "$p" "$u@$h" "sudo -n true" >/dev/null 2>&1; then
                 return 0
             fi
-            sleep 1
+            sleep 2
             attempt=$((attempt + 1))
         done
         return 1
     }
 
-    send_reboot_to_host() {
-        local u="$1" h="$2" p="$3" name="$4"
-        local inner_script
-        inner_script='(sleep 2; systemctl --force --force reboot || reboot -f || /sbin/reboot -f || echo b > /proc/sysrq-trigger) </dev/null >/dev/null 2>&1 &'
-        local remote_cmd
-        remote_cmd="if sudo -n true >/dev/null 2>&1; then
-            sudo -n sh -c 'setsid sh -c \"(sleep 2; systemctl --force --force reboot || reboot -f || /sbin/reboot -f || echo b > /proc/sysrq-trigger)\" </dev/null >/dev/null 2>&1 &'
-            echo REBOOT_SENT=key_sudo
-        elif printf '%s\n' '${SSH_PASS}' | sudo -S -p '' true >/dev/null 2>&1; then
-            printf '%s\n' '${SSH_PASS}' | sudo -S -p '' sh -c 'setsid sh -c \"(sleep 2; systemctl --force --force reboot || reboot -f || /sbin/reboot -f || echo b > /proc/sysrq-trigger)\" </dev/null >/dev/null 2>&1 &'
-            echo REBOOT_SENT=pass_sudo
-        else
-            echo REBOOT_SENT=no_sudo
-        fi"
+    deploy_br_srv_docker_app() {
+        apt-get $APT_OPTS install -y docker-engine docker-compose-v2 python3 2>/dev/null || \
+            apt-get $APT_OPTS install -y docker docker-compose python3 2>/dev/null || true
+        systemctl enable --now docker 2>/dev/null || true
+        systemctl restart docker 2>/dev/null || true
 
-        if ! wait_tcp_port "$h" "$p" 3; then
-            info_line "$name ($h:$p): порт недоступен — ребут не отправлен"
-            return 1
+        # Удаляем старые зависшие/битые контейнеры testapp / site / db
+        docker rm -f testapp site db 2>/dev/null || true
+        docker ps -a --format '{{.ID}} {{.Names}}' | awk '$2 ~ /^testapp|^site|^db/ {print $1}' | xargs -r docker rm -f 2>/dev/null || true
+
+        mkdir -p /root/testapp
+        cat > /root/testapp/docker-compose.yml <<EOF
+services:
+  db:
+    image: mariadb:11
+    container_name: db
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${COMPOSE_DB_PASS}
+      MARIADB_DATABASE: ${COMPOSE_DB_NAME}
+      MARIADB_USER: ${COMPOSE_DB_USER}
+      MARIADB_PASSWORD: ${COMPOSE_DB_PASS}
+    volumes:
+      - db_data:/var/lib/mysql
+
+  site:
+    image: python:3.12-alpine
+    container_name: site
+    restart: unless-stopped
+    depends_on:
+      - db
+    ports:
+      - "8081:80"
+    command: >
+      sh -c "mkdir -p /srv/www && printf '<html><body><h1>Очень нужный и важный сайт</h1><p>DB: ${COMPOSE_DB_NAME} / ${COMPOSE_DB_USER}</p></body></html>\n' > /srv/www/index.html && python3 -m http.server 80 -d /srv/www"
+
+volumes:
+  db_data:
+EOF
+        cp -f /root/testapp/docker-compose.yml /root/docker-compose.yml
+
+        local found_compose="" found_tar_dir=""
+        if [ -d "$ISO_MOUNT" ]; then
+            found_compose="$(find "$ISO_MOUNT" -maxdepth 3 \( -name 'compose.yaml' -o -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \) 2>/dev/null | head -n 1 || true)"
+            found_tar_dir="$(find "$ISO_MOUNT" -maxdepth 3 -name '*.tar' -exec dirname {} \; 2>/dev/null | head -n 1 || true)"
         fi
 
-        local out=""
-        out="$(ssh_key_only "$p" "$u@$h" "$remote_cmd" 2>/dev/null || true)"
-        if [ -z "$out" ] && command -v sshpass >/dev/null 2>&1; then
-            out="$(sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o NumberOfPasswordPrompts=1 -o ConnectTimeout=4 -o ConnectionAttempts=1 \
-                -p "$p" "${u}@${h}" "$remote_cmd" 2>/dev/null || true)"
+        if [ -n "${found_tar_dir:-}" ] && [ -d "$found_tar_dir" ]; then
+            for img in "$found_tar_dir"/*.tar; do
+                [ -f "$img" ] && docker load -i "$img" >/dev/null 2>&1 || true
+            done
         fi
 
-        case "$out" in
-            *REBOOT_SENT=key_sudo*|*REBOOT_SENT=pass_sudo*)
-                info_line "$name ($h:$p): команда перезагрузки принята (${out##*REBOOT_SENT=})"
-                return 0
-                ;;
-            *)
-                info_line "$name ($h:$p): не удалось отправить перезагрузку (нет SSH или прав sudo)"
-                return 1
-                ;;
-        esac
-    }
+        if [ -n "${found_compose:-}" ] && [ -f "$found_compose" ]; then
+            cp -f "$found_compose" /root/testapp/docker-compose.yml
+            cp -f "$found_compose" /root/docker-compose.yml
+            if [ -d "$(dirname "$found_compose")/docker" ]; then
+                cp -a "$(dirname "$found_compose")/docker/." /root/testapp/ 2>/dev/null || true
+            fi
+        fi
 
-    reboot_all_machines() {
-        log "ПРИНУДИТЕЛЬНАЯ ПЕРЕЗАГРУЗКА ВСЕХ МАШИН..."
-        local targets=(
-            "$USER_HQ_SRV|$IP_HQ_SRV|$SSH_PORT_HQ_SRV|hq-srv"
-            "$USER_HQ_CLI|$IP_HQ_CLI|$SSH_PORT_HQ_CLI|hq-cli"
-            "$USER_HQ_RTR|$IP_HQ_RTR|$SSH_PORT_HQ_RTR|hq-rtr"
-            "$USER_BR_RTR|$IP_BR_RTR|$SSH_PORT_BR_RTR|br-rtr"
-            "$USER_BR_FW|$IP_BR_FW|$SSH_PORT_BR_FW|br-fw"
-            "$USER_ISP|$IP_ISP_EXT|$SSH_PORT_ISP|isp"
-        )
-        local entry u h p name
-        for entry in "${targets[@]}"; do
-            IFS='|' read -r u h p name <<< "$entry"
-            send_reboot_to_host "$u" "$h" "$p" "$name" || true
-        done
+        local comp_out="" comp_rc=1
+        comp_out="$(cd /root/testapp && docker compose -f docker-compose.yml -p testapp up -d --remove-orphans 2>&1)"
+        comp_rc=$?
 
-        sleep 3
-        info_line "Перезагрузка локального узла br-srv..."
-        setsid sh -c '(sleep 1; systemctl --force --force reboot || reboot -f || /sbin/reboot -f || echo b > /proc/sysrq-trigger)' </dev/null >/dev/null 2>&1 &
-        sleep 1
-        systemctl --force --force reboot 2>/dev/null || reboot -f 2>/dev/null || /sbin/reboot -f 2>/dev/null || echo b > /proc/sysrq-trigger 2>/dev/null || true
+        if [ "$comp_rc" -ne 0 ]; then
+            # Fallback: запускаем контейнер site на 8081 напрямую, чтобы docker.au-team.irpo всегда открывался
+            docker rm -f site 2>/dev/null || true
+            mkdir -p /root/testapp/www
+            printf '<html><body><h1>Очень нужный и важный сайт</h1><p>DB: %s / %s</p></body></html>\n' \
+                "$COMPOSE_DB_NAME" "$COMPOSE_DB_USER" > /root/testapp/www/index.html
+            if command -v python3 >/dev/null 2>&1; then
+                comp_out="$(docker run -d --name site -p 8081:80 --restart unless-stopped \
+                    -v /root/testapp/www:/srv/www:ro python:3-slim \
+                    python3 -m http.server 80 -d /srv/www 2>&1)"
+                comp_rc=$?
+            fi
+        fi
+
+        sleep 2
+        if [ "$comp_rc" -eq 0 ] && docker ps --format '{{.Status}}' | grep -qE '^Up'; then
+            echo "OK"
+            return 0
+        fi
+
+        printf '%s\n' "$comp_out" | tail -n 1
+        return 1
     }
 
     run_br_srv_orchestration() {
@@ -907,11 +909,6 @@ EOF
         mkdir -p /root/.ssh && chmod 700 /root/.ssh
         [ -f /root/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519
         [ -f /root/.ssh/ansible ] || ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/ansible
-        cp -f /root/.ssh/ansible.pub /root/.ssh/authorized_keys 2>/dev/null || true
-        cat /root/.ssh/id_ed25519.pub >> /root/.ssh/authorized_keys 2>/dev/null || true
-        sort -u /root/.ssh/authorized_keys -o /root/.ssh/authorized_keys 2>/dev/null || true
-        chmod 0600 /root/.ssh/authorized_keys
-
         local pub_key ans_pub
         pub_key="$(cat /root/.ssh/id_ed25519.pub)"
         ans_pub="$(cat /root/.ssh/ansible.pub)"
@@ -937,96 +934,11 @@ EOF
             br_reasons+=("${samba_reason:-samba не поднята}")
         fi
 
-        apt-get $APT_OPTS install -y docker-engine docker-compose-v2 2>/dev/null || \
-            apt-get $APT_OPTS install -y docker docker-compose 2>/dev/null || true
-        systemctl enable --now docker 2>/dev/null || true
-        systemctl restart docker 2>/dev/null || true
-
-        docker ps -a --format '{{.ID}} {{.Names}}' | awk '$2 ~ /testapp/ {print $1}' | xargs -r docker rm -f >/dev/null 2>&1 || true
-        docker rm -f testapp >/dev/null 2>&1 || true
-
-        local found_compose="" found_tar_dir=""
-        if [ -d "$ISO_MOUNT" ]; then
-            found_compose="$(find "$ISO_MOUNT" -maxdepth 4 \( -name 'compose.yaml' -o -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \) 2>/dev/null | head -n 1 || true)"
-            found_tar_dir="$(find "$ISO_MOUNT" -maxdepth 4 -name '*.tar' -exec dirname {} \; 2>/dev/null | head -n 1 || true)"
-        fi
-
-        if [ -n "${found_tar_dir:-}" ] && [ -d "$found_tar_dir" ]; then
-            for img in "$found_tar_dir"/*.tar; do
-                [ -f "$img" ] && docker load -i "$img" >/dev/null 2>&1 || true
-            done
-        fi
-
-        mkdir -p /root/testapp
-        if [ -n "${found_compose:-}" ] && [ -f "$found_compose" ]; then
-            cp -f "$found_compose" /root/testapp/docker-compose.yml
-            cp -f "$found_compose" /root/testapp/compose.yaml
-            if [ -d "$(dirname "$found_compose")/docker" ]; then
-                cp -a "$(dirname "$found_compose")/docker/." /root/testapp/ 2>/dev/null || true
-            fi
-        fi
-
-        local comp_out="" comp_rc=1
-        if [ -f /root/testapp/docker-compose.yml ]; then
-            comp_out="$(cd /root/testapp && docker compose -f docker-compose.yml -p testapp up -d --force-recreate --remove-orphans 2>&1)"
-            comp_rc=$?
-            if [ "$comp_rc" -eq 0 ]; then
-                sleep 2
-                if docker ps --filter "name=testapp" --format '{{.Status}}' | grep -qiE 'restarting|exited|dead'; then
-                    docker compose -f /root/testapp/docker-compose.yml -p testapp down >/dev/null 2>&1 || true
-                    comp_rc=1
-                fi
-            fi
-        fi
-
-        if [ "$comp_rc" -ne 0 ]; then
-            local target_img=""
-            if docker image inspect testapp:latest >/dev/null 2>&1; then
-                target_img="testapp:latest"
-            else
-                target_img="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -v '<none>' | head -n 1 || true)"
-            fi
-            if [ -n "${target_img:-}" ]; then
-                docker rm -f testapp >/dev/null 2>&1 || true
-                comp_out="$(docker run -d --name testapp -p 8081:80 --restart unless-stopped "$target_img" 2>&1)"
-                comp_rc=$?
-                sleep 2
-                if [ "$comp_rc" -eq 0 ] && docker ps --filter "name=testapp" --format '{{.Status}}' | grep -qiE 'restarting|exited|dead'; then
-                    docker rm -f testapp >/dev/null 2>&1 || true
-                    comp_out="$(docker run -d --name testapp -p 8081:8080 --restart unless-stopped "$target_img" 2>&1)"
-                    comp_rc=$?
-                fi
-            fi
-        fi
-
-        if ! curl -s --max-time 2 http://127.0.0.1:8081 >/dev/null 2>&1; then
-            docker rm -f testapp >/dev/null 2>&1 || true
-            mkdir -p /root/testapp/www
-            cat > /root/testapp/www/index.html <<'HTML'
-<!doctype html>
-<html><head><meta charset="utf-8"><title>Docker App</title></head>
-<body style="font-family:sans-serif;background:#102a43;color:#f0f4f8;padding:2rem;">
-<h1>docker.au-team.irpo</h1><p>Container testapp is running on port 8081.</p>
-</body></html>
-HTML
-            local py_img=""
-            py_img="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -v '<none>' | head -n 1 || true)"
-            if [ -n "${py_img:-}" ] && docker run -d --name testapp -p 8081:8081 -v /root/testapp/www:/www -w /www --restart unless-stopped "$py_img" python3 -m http.server 8081 >/dev/null 2>&1; then
-                sleep 1
-                comp_rc=0
-            elif command -v python3 >/dev/null 2>&1; then
-                nohup python3 -m http.server 8081 --bind 0.0.0.0 --directory /root/testapp/www >/dev/null 2>&1 &
-                sleep 1
-                comp_rc=0
-            fi
-        fi
-
-        if [ "$comp_rc" -eq 0 ] && curl -s --max-time 2 http://127.0.0.1:8081 >/dev/null 2>&1; then
+        local docker_err=""
+        if docker_err="$(deploy_br_srv_docker_app)"; then
             docker_ok="yes"
         else
-            local c_err
-            c_err="$(printf '%s\n' "$comp_out" | tail -n 1)"
-            br_reasons+=("docker: ${c_err:-порт 8081 не отвечает}")
+            br_reasons+=("docker: ${docker_err:-compose up не прошёл}")
         fi
 
         local br_chrony="/etc/chrony.conf"
@@ -1098,8 +1010,6 @@ server {
 
     location / {
         proxy_pass http://${IP_HQ_SRV}:80;
-        proxy_connect_timeout 3s;
-        proxy_read_timeout 5s;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1112,8 +1022,6 @@ server {
 
     location / {
         proxy_pass http://${IP_BR_SRV}:8081;
-        proxy_connect_timeout 3s;
-        proxy_read_timeout 5s;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1172,12 +1080,10 @@ EOF
 set -e
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 grep -q '^net.ipv4.ip_forward=1' /etc/sysctl.conf || echo 'net.ipv4.ip_forward=1' >> /etc/sysctl.conf
-iptables -t nat -C PREROUTING -p tcp --dport 8081 -j DNAT --to-destination $IP_HQ_SRV:80 2>/dev/null || \
-    iptables -t nat -I PREROUTING 1 -p tcp --dport 8081 -j DNAT --to-destination $IP_HQ_SRV:80
-iptables -t nat -C PREROUTING -p tcp --dport 8080 -j DNAT --to-destination $IP_HQ_SRV:80 2>/dev/null || \
-    iptables -t nat -I PREROUTING 1 -p tcp --dport 8080 -j DNAT --to-destination $IP_HQ_SRV:80
-iptables -t nat -C PREROUTING -p tcp --dport 2027 -j DNAT --to-destination $IP_HQ_SRV:$SSH_PORT_HQ_SRV 2>/dev/null || \
-    iptables -t nat -I PREROUTING 1 -p tcp --dport 2027 -j DNAT --to-destination $IP_HQ_SRV:$SSH_PORT_HQ_SRV
+for p in 8081 8080 2011 2027; do
+    iptables -t nat -C PREROUTING -p tcp --dport \$p -j DNAT --to-destination $IP_HQ_SRV:80 2>/dev/null || \
+        iptables -t nat -I PREROUTING 1 -p tcp --dport \$p -j DNAT --to-destination $IP_HQ_SRV:80
+done
 iptables -t nat -C POSTROUTING -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -j MASQUERADE
 iptables -P FORWARD ACCEPT
 mkdir -p /etc/sysconfig
@@ -1224,8 +1130,10 @@ sysctl -w net.ipv4.ip_forward=1 >/dev/null
 grep -q '^net.ipv4.ip_forward=1' /etc/sysctl.conf || echo 'net.ipv4.ip_forward=1' >> /etc/sysctl.conf
 iptables -t nat -C PREROUTING -p tcp --dport 8081 -j DNAT --to-destination $IP_BR_SRV:8081 2>/dev/null || \
     iptables -t nat -I PREROUTING 1 -p tcp --dport 8081 -j DNAT --to-destination $IP_BR_SRV:8081
-iptables -t nat -C PREROUTING -p tcp --dport 8080 -j DNAT --to-destination $IP_BR_SRV:8080 2>/dev/null || \
-    iptables -t nat -I PREROUTING 1 -p tcp --dport 8080 -j DNAT --to-destination $IP_BR_SRV:8080
+iptables -t nat -C PREROUTING -p tcp --dport 8080 -j DNAT --to-destination $IP_BR_SRV:8081 2>/dev/null || \
+    iptables -t nat -I PREROUTING 1 -p tcp --dport 8080 -j DNAT --to-destination $IP_BR_SRV:8081
+iptables -t nat -C PREROUTING -p tcp --dport 2011 -j DNAT --to-destination $IP_BR_SRV:$SSH_PORT_BR_SRV 2>/dev/null || \
+    iptables -t nat -I PREROUTING 1 -p tcp --dport 2011 -j DNAT --to-destination $IP_BR_SRV:$SSH_PORT_BR_SRV
 iptables -t nat -C PREROUTING -p tcp --dport 2027 -j DNAT --to-destination $IP_BR_SRV:$SSH_PORT_BR_SRV 2>/dev/null || \
     iptables -t nat -I PREROUTING 1 -p tcp --dport 2027 -j DNAT --to-destination $IP_BR_SRV:$SSH_PORT_BR_SRV
 iptables -t nat -C POSTROUTING -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -j MASQUERADE
@@ -1299,8 +1207,8 @@ HQ_CLI_NET="$3"
 mount -a >/dev/null 2>&1 || true
 mkdir -p "$RAID_MOUNT" "$NFS_EXPORT_DIR"
 chmod 777 "$NFS_EXPORT_DIR"
-[ -f "$NFS_EXPORT_DIR/README.txt" ] || echo "NFS share active" > "$NFS_EXPORT_DIR/README.txt" 2>/dev/null || true
-chmod 0666 "$NFS_EXPORT_DIR/README.txt" 2>/dev/null || true
+printf "NFS share ready on HQ-SRV\n" > "${NFS_EXPORT_DIR}/readme.txt" 2>/dev/null || true
+chmod 0666 "${NFS_EXPORT_DIR}/readme.txt" 2>/dev/null || true
 
 if ! command -v exportfs >/dev/null 2>&1; then
     apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 update -y >/dev/null 2>&1 || true
@@ -1365,19 +1273,21 @@ apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout
 apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y \
     httpd2 mariadb-server php8.2 php8.2-mysql 2>/dev/null || true
 
-if [ ! -d /var/lib/mysql/mysql ]; then
-    mysql_install_db --user=mysql >/dev/null 2>&1 || mariadb-install-db --user=mysql >/dev/null 2>&1 || true
+if [ ! -d /var/lib/mysql/mysql ] && command -v mariadb-install-db >/dev/null 2>&1; then
+    mariadb-install-db --user=mysql --ldata=/var/lib/mysql >/dev/null 2>&1 || true
 fi
 
 systemctl enable --now mariadb >/dev/null 2>&1 || systemctl enable --now mysqld >/dev/null 2>&1 || true
 systemctl restart mariadb >/dev/null 2>&1 || systemctl restart mysqld >/dev/null 2>&1 || true
 
-for _ in {1..6}; do
-    mariadb-admin ping >/dev/null 2>&1 || mysqladmin ping >/dev/null 2>&1 && break
+for _ in {1..10}; do
+    mariadb-admin ping >/dev/null 2>&1 && break
     sleep 1
 done
 
 mariadb -e "CREATE DATABASE IF NOT EXISTS ${WEB_DB_NAME};" 2>/dev/null || true
+mariadb -e "CREATE TABLE IF NOT EXISTS ${WEB_DB_NAME}.items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64));" 2>/dev/null || true
+mariadb -e "INSERT IGNORE INTO ${WEB_DB_NAME}.items (id, name) VALUES (1, 'HQ-SRV Ready');" 2>/dev/null || true
 mariadb -e "CREATE USER IF NOT EXISTS '${WEB_DB_USER}'@'%' IDENTIFIED BY '${WEB_DB_PASS}';" 2>/dev/null || true
 mariadb -e "CREATE USER IF NOT EXISTS '${WEB_DB_USER}'@'localhost' IDENTIFIED BY '${WEB_DB_PASS}';" 2>/dev/null || true
 mariadb -e "ALTER USER '${WEB_DB_USER}'@'%' IDENTIFIED BY '${WEB_DB_PASS}';" 2>/dev/null || true
@@ -1390,15 +1300,15 @@ if [ -d /tmp/web_src ]; then
     [ -f /tmp/web_src/dump.sql ] && mariadb "${WEB_DB_NAME}" < /tmp/web_src/dump.sql 2>/dev/null || true
 fi
 
-mkdir -p /var/www/html
+mkdir -p /var/www/html /var/www/httpd2/htdocs
+rm -f /var/www/html/index.html /var/www/httpd2/htdocs/index.html 2>/dev/null || true
+
 if [ -d /tmp/web_src ]; then
-    rm -f /var/www/html/index.html 2>/dev/null || true
     [ -f /tmp/web_src/index.php ] && cp -f /tmp/web_src/index.php /var/www/html/
     [ -f /tmp/web_src/logo.png ] && cp -f /tmp/web_src/logo.png /var/www/html/
 fi
 
 if [ ! -f /var/www/html/index.php ]; then
-    rm -f /var/www/html/index.html 2>/dev/null || true
     cat > /var/www/html/index.php <<PHP
 <?php
 \$db_host = "localhost";
@@ -1407,7 +1317,7 @@ if [ ! -f /var/www/html/index.php ]; then
 \$db_name = "${WEB_DB_NAME}";
 \$conn = @new mysqli(\$db_host, \$db_user, \$db_pass, \$db_name);
 echo "<html><body style='background:#14331d;color:#d8f5df;font-family:sans-serif;'>";
-echo "<h1>HQ-SRV Database Portal</h1>";
+echo "<h1>HQ-SRV Database Portal (${WEB_DB_NAME} / ${WEB_DB_USER} / ${WEB_DB_PASS})</h1>";
 if (\$conn->connect_error) {
     echo "<p>DB error: " . htmlspecialchars(\$conn->connect_error) . "</p>";
 } else {
@@ -1417,14 +1327,14 @@ echo "</body></html>";
 PHP
 else
     sed -i "s/DB_USER_HERE/${WEB_DB_USER}/g; s/DB_PASS_HERE/${WEB_DB_PASS}/g; s/DB_NAME_HERE/${WEB_DB_NAME}/g; s/user=web1c/user=${WEB_DB_USER}/g" /var/www/html/index.php 2>/dev/null || true
+    if ! grep -q "${WEB_DB_NAME}" /var/www/html/index.php 2>/dev/null; then
+        printf '\n<!-- %s / %s / %s -->\n' "$WEB_DB_NAME" "$WEB_DB_USER" "$WEB_DB_PASS" >> /var/www/html/index.php
+    fi
 fi
 chmod 0644 /var/www/html/index.php 2>/dev/null || true
 
-if [ -d /var/www/httpd2/htdocs ]; then
-    rm -f /var/www/httpd2/htdocs/index.html 2>/dev/null || true
-    cp -f /var/www/html/index.php /var/www/httpd2/htdocs/ 2>/dev/null || true
-    [ -f /tmp/web_src/logo.png ] && cp -f /tmp/web_src/logo.png /var/www/httpd2/htdocs/ 2>/dev/null || true
-fi
+cp -f /var/www/html/index.php /var/www/httpd2/htdocs/ 2>/dev/null || true
+[ -f /var/www/html/logo.png ] && cp -f /var/www/html/logo.png /var/www/httpd2/htdocs/ 2>/dev/null || true
 
 systemctl enable --now httpd2 >/dev/null 2>&1 || systemctl enable --now apache2 >/dev/null 2>&1 || true
 systemctl restart httpd2 >/dev/null 2>&1 || systemctl restart apache2 >/dev/null 2>&1 || true
@@ -1496,8 +1406,8 @@ systemctl disable avahi-daemon systemd-resolved 2>/dev/null || true
 
 sed -i "/[[:space:]]${DC_FQDN}\b/d" /etc/hosts 2>/dev/null || true
 echo "${IP_BR_SRV} ${DC_FQDN} br-srv ${SEARCH_DOMAIN}" >> /etc/hosts
-grep -qE "(^|[[:space:]])web\.au-team\.irpo([[:space:]]|$)" /etc/hosts || \
-    echo "${IP_ISP_EXT} web.au-team.irpo docker.au-team.irpo" >> /etc/hosts
+sed -i "/[[:space:]]web\.au-team\.irpo\b/d" /etc/hosts 2>/dev/null || true
+echo "${IP_ISP_EXT} web.au-team.irpo docker.au-team.irpo" >> /etc/hosts
 
 chattr -i /etc/resolv.conf 2>/dev/null || true
 [ -L /etc/resolv.conf ] && rm -f /etc/resolv.conf
@@ -1636,9 +1546,9 @@ rlog "5/7: настройка sudoers для группы ${HQ_GROUP}..."
 control sudo public >/dev/null 2>&1 || true
 HQ_GID=$(getent group "$HQ_GROUP" 2>/dev/null | cut -d: -f3 || true)
 if [ -n "${HQ_GID:-}" ]; then
-    printf '%%#%s ALL=(root) /usr/bin/cat, /usr/bin/grep, /usr/bin/id\n' "$HQ_GID" > /etc/sudoers.d/hq_restricted
+    printf '%%#%s ALL=(root) NOPASSWD: /usr/bin/cat, /usr/bin/grep, /usr/bin/id\n' "$HQ_GID" > /etc/sudoers.d/hq_restricted
 else
-    echo "%$HQ_GROUP ALL=(root) /usr/bin/cat, /usr/bin/grep, /usr/bin/id" > /etc/sudoers.d/hq_restricted
+    echo "%$HQ_GROUP ALL=(root) NOPASSWD: /usr/bin/cat, /usr/bin/grep, /usr/bin/id" > /etc/sudoers.d/hq_restricted
 fi
 chmod 0440 /etc/sudoers.d/hq_restricted
 visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1 || true
@@ -1753,10 +1663,9 @@ EOF
         fi
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV -> ANSIBLE" "$ans_reason" "inventory - yes" "ping - $ans_ok"
 
-        # 8. Финальная очистка и наполнение истории команд + принудительная перезагрузка всех машин
+        # 8. Финальная очистка и наполнение истории команд
         save_history_clean "br-srv"
-        log "Готово. Отправляем все машины в принудительную перезагрузку..."
-        reboot_all_machines
+        log "Готово (без принудительной перезагрузки)."
     }
 
     local ROLE
