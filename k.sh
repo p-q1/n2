@@ -580,19 +580,45 @@ EOF
     ssh_key_only() {
         local port="$1" target="$2"
         shift 2
-        ssh -i /root/.ssh/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            -o ConnectTimeout=5 -p "$port" "$target" "$@"
+        local opts=(
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=no
+            -o UserKnownHostsFile=/dev/null
+            -o ConnectTimeout=5
+            -o ConnectionAttempts=1
+            -p "$port"
+        )
+        if [ -f /root/.ssh/ansible ]; then
+            ssh -i /root/.ssh/ansible "${opts[@]}" "$target" "$@" 2>/dev/null && return 0
+        fi
+        if [ -f /root/.ssh/id_ed25519 ]; then
+            ssh -i /root/.ssh/id_ed25519 "${opts[@]}" "$target" "$@" 2>/dev/null && return 0
+        fi
+        ssh "${opts[@]}" "$target" "$@" 2>/dev/null
     }
 
     scp_key_only() {
         local port="$1"
         shift
-        scp -i /root/.ssh/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            -o ConnectTimeout=5 -P "$port" "$@"
+        local opts=(
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=no
+            -o UserKnownHostsFile=/dev/null
+            -o ConnectTimeout=5
+            -o ConnectionAttempts=1
+            -P "$port"
+        )
+        if [ -f /root/.ssh/ansible ]; then
+            scp -i /root/.ssh/ansible "${opts[@]}" "$@" 2>/dev/null && return 0
+        fi
+        if [ -f /root/.ssh/id_ed25519 ]; then
+            scp -i /root/.ssh/id_ed25519 "${opts[@]}" "$@" 2>/dev/null && return 0
+        fi
+        scp "${opts[@]}" "$@" 2>/dev/null
     }
 
     wait_tcp_port() {
-        local host="$1" port="$2" max_wait="${3:-15}"
+        local host="$1" port="$2" max_wait="${3:-6}"
         local waited=0
         while [ "$waited" -lt "$max_wait" ]; do
             if bash -c "exec 3<>/dev/tcp/${host}/${port}" 2>/dev/null; then
@@ -744,25 +770,41 @@ EOF
             grep -qxF \"${ans_pub}\" \"/home/${u}/.ssh/authorized_keys\" 2>/dev/null || echo \"${ans_pub}\" >> \"/home/${u}/.ssh/authorized_keys\"; \
             chown -R \"${u}:${u}\" \"/home/${u}\"'"
 
-        wait_tcp_port "$h" "$p" 10 || true
+        wait_tcp_port "$h" "$p" 5 || return 1
 
         local attempt=1
-        while [ "$attempt" -le 4 ]; do
+        while [ "$attempt" -le 3 ]; do
             if ssh_key_only "$p" "$u@$h" "sudo -n true" >/dev/null 2>&1; then
                 return 0
             fi
 
-            sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o NumberOfPasswordPrompts=1 -o ConnectTimeout=5 -o PreferredAuthentications=password \
-                -o PubkeyAuthentication=no -p "$p" "${u}@${h}" "$repair_cmd" >/dev/null 2>&1 || true
+            if command -v sshpass >/dev/null 2>&1; then
+                sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                    -o NumberOfPasswordPrompts=1 -o ConnectTimeout=4 -o ConnectionAttempts=1 \
+                    -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+                    -p "$p" "${u}@${h}" "$repair_cmd" >/dev/null 2>&1 || true
+            fi
 
             if ssh_key_only "$p" "$u@$h" "sudo -n true" >/dev/null 2>&1; then
                 return 0
             fi
-            sleep 2
+            sleep 1
             attempt=$((attempt + 1))
         done
         return 1
+    }
+
+    trigger_remote_reboot() {
+        local u="$1" h="$2" p="$3" name="$4"
+        local reb_cmd
+        reb_cmd="sudo -n sh -c 'setsid sh -c \"sleep 1; systemctl --force --force reboot || reboot -f || echo b > /proc/sysrq-trigger\" >/dev/null 2>&1 < /dev/null &' >/dev/null 2>&1 || true"
+        ssh_key_only "$p" "$u@$h" "$reb_cmd" >/dev/null 2>&1 || true
+        if command -v sshpass >/dev/null 2>&1; then
+            sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o NumberOfPasswordPrompts=1 -o ConnectTimeout=3 -o ConnectionAttempts=1 \
+                -p "$p" "${u}@${h}" "$reb_cmd" >/dev/null 2>&1 || true
+        fi
+        info_line "Команда перезагрузки отправлена на $name ($h:$p)"
     }
 
     reboot_all_machines() {
@@ -775,16 +817,22 @@ EOF
             "$USER_BR_FW|$IP_BR_FW|$SSH_PORT_BR_FW|br-fw"
             "$USER_ISP|$IP_ISP_EXT|$SSH_PORT_ISP|isp"
         )
-        local entry u h p name
+        local pids=() entry u h p name
         for entry in "${targets[@]}"; do
             IFS='|' read -r u h p name <<< "$entry"
-            info_line "Отправка команды перезагрузки на $name ($h:$p)..."
-            ssh_key_only "$p" "$u@$h" "sudo -n sh -c '(sleep 2; reboot -f || systemctl reboot -f) </dev/null >/dev/null 2>&1 &'" >/dev/null 2>&1 || true
+            trigger_remote_reboot "$u" "$h" "$p" "$name" &
+            pids+=("$!")
         done
-        sleep 3
+
+        local pid
+        for pid in "${pids[@]}"; do
+            wait "$pid" 2>/dev/null || true
+        done
+
+        sleep 2
         info_line "Перезагрузка локального узла br-srv..."
-        nohup bash -c 'sleep 2; reboot -f || systemctl reboot -f' >/dev/null 2>&1 &
-        reboot -f 2>/dev/null || systemctl reboot -f 2>/dev/null || true
+        setsid bash -c 'sleep 1; systemctl --force --force reboot || reboot -f || echo b > /proc/sysrq-trigger' >/dev/null 2>&1 < /dev/null &
+        systemctl --force --force reboot 2>/dev/null || reboot -f 2>/dev/null || echo b > /proc/sysrq-trigger 2>/dev/null || true
     }
 
     run_br_srv_orchestration() {
@@ -837,6 +885,11 @@ EOF
         mkdir -p /root/.ssh && chmod 700 /root/.ssh
         [ -f /root/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519
         [ -f /root/.ssh/ansible ] || ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/ansible
+        cp -f /root/.ssh/ansible.pub /root/.ssh/authorized_keys 2>/dev/null || true
+        cat /root/.ssh/id_ed25519.pub >> /root/.ssh/authorized_keys 2>/dev/null || true
+        sort -u /root/.ssh/authorized_keys -o /root/.ssh/authorized_keys 2>/dev/null || true
+        chmod 0600 /root/.ssh/authorized_keys
+
         local pub_key ans_pub
         pub_key="$(cat /root/.ssh/id_ed25519.pub)"
         ans_pub="$(cat /root/.ssh/ansible.pub)"
@@ -1348,7 +1401,7 @@ chmod 0644 /var/www/html/index.php 2>/dev/null || true
 if [ -d /var/www/httpd2/htdocs ]; then
     rm -f /var/www/httpd2/htdocs/index.html 2>/dev/null || true
     cp -f /var/www/html/index.php /var/www/httpd2/htdocs/ 2>/dev/null || true
-    [ -f /var/www/html/logo.png ] && cp -f /var/www/html/logo.png /var/www/httpd2/htdocs/ 2>/dev/null || true
+    [ -f /tmp/web_src/logo.png ] && cp -f /tmp/web_src/logo.png /var/www/httpd2/htdocs/ 2>/dev/null || true
 fi
 
 systemctl enable --now httpd2 >/dev/null 2>&1 || systemctl enable --now apache2 >/dev/null 2>&1 || true
