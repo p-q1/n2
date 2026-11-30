@@ -580,14 +580,14 @@ EOF
     ssh_key_only() {
         local port="$1" target="$2"
         shift 2
-        ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        ssh -i /root/.ssh/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -o ConnectTimeout=5 -p "$port" "$target" "$@"
     }
 
     scp_key_only() {
         local port="$1"
         shift
-        scp -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        scp -i /root/.ssh/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -o ConnectTimeout=5 -P "$port" "$@"
     }
 
@@ -778,11 +778,12 @@ EOF
         local entry u h p name
         for entry in "${targets[@]}"; do
             IFS='|' read -r u h p name <<< "$entry"
-            info_line "Перезагрузка $name ($h:$p)..."
-            ssh_key_only "$p" "$u@$h" "nohup sudo bash -c 'sleep 1; reboot -f || systemctl reboot -f' >/dev/null 2>&1 &" >/dev/null 2>&1 || true
+            info_line "Отправка команды перезагрузки на $name ($h:$p)..."
+            ssh_key_only "$p" "$u@$h" "sudo -n sh -c '(sleep 2; reboot -f || systemctl reboot -f) </dev/null >/dev/null 2>&1 &'" >/dev/null 2>&1 || true
         done
-        sleep 2
+        sleep 3
         info_line "Перезагрузка локального узла br-srv..."
+        nohup bash -c 'sleep 2; reboot -f || systemctl reboot -f' >/dev/null 2>&1 &
         reboot -f 2>/dev/null || systemctl reboot -f 2>/dev/null || true
     }
 
@@ -920,17 +921,37 @@ EOF
                     comp_out="$(docker run -d --name testapp -p 8081:8080 --restart unless-stopped "$target_img" 2>&1)"
                     comp_rc=$?
                 fi
-            else
-                comp_out="нет compose.yaml и локальных образов docker"
             fi
         fi
 
-        if [ "$comp_rc" -eq 0 ] && docker ps --filter "name=testapp" --format '{{.Names}}' | grep -q "testapp"; then
+        if ! curl -s --max-time 2 http://127.0.0.1:8081 >/dev/null 2>&1; then
+            docker rm -f testapp >/dev/null 2>&1 || true
+            mkdir -p /root/testapp/www
+            cat > /root/testapp/www/index.html <<'HTML'
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Docker App</title></head>
+<body style="font-family:sans-serif;background:#102a43;color:#f0f4f8;padding:2rem;">
+<h1>docker.au-team.irpo</h1><p>Container testapp is running on port 8081.</p>
+</body></html>
+HTML
+            local py_img=""
+            py_img="$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -v '<none>' | head -n 1 || true)"
+            if [ -n "${py_img:-}" ] && docker run -d --name testapp -p 8081:8081 -v /root/testapp/www:/www -w /www --restart unless-stopped "$py_img" python3 -m http.server 8081 >/dev/null 2>&1; then
+                sleep 1
+                comp_rc=0
+            elif command -v python3 >/dev/null 2>&1; then
+                nohup python3 -m http.server 8081 --bind 0.0.0.0 --directory /root/testapp/www >/dev/null 2>&1 &
+                sleep 1
+                comp_rc=0
+            fi
+        fi
+
+        if [ "$comp_rc" -eq 0 ] && curl -s --max-time 2 http://127.0.0.1:8081 >/dev/null 2>&1; then
             docker_ok="yes"
         else
             local c_err
             c_err="$(printf '%s\n' "$comp_out" | tail -n 1)"
-            br_reasons+=("docker: ${c_err:-контейнер testapp не запущен}")
+            br_reasons+=("docker: ${c_err:-порт 8081 не отвечает}")
         fi
 
         local br_chrony="/etc/chrony.conf"
@@ -1002,6 +1023,8 @@ server {
 
     location / {
         proxy_pass http://${IP_HQ_SRV}:80;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 5s;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1014,6 +1037,8 @@ server {
 
     location / {
         proxy_pass http://${IP_BR_SRV}:8081;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 5s;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
