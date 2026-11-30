@@ -52,7 +52,7 @@ mod2_run() {
     local AD_DOMAIN="AU-TEAM"
     local AD_ADMIN_PASS="P@ssw0rd"
     local HQ_GROUP="hq"
-    local HQ_USER_PASS="P@ssw0rd123"
+    local HQ_USER_PASS="P@ssw0rd123!"
 
     local RAID_DEV="/dev/md0"
     local RAID_LEVEL="0"
@@ -668,23 +668,33 @@ EOF
         local attempt=1
         while [ "$attempt" -le 3 ]; do
             ensure_samba_service_running
-            last_err="$(samba-tool group add "$HQ_GROUP" 2>&1 || true)"
-            local i
+            samba-tool domain passwordsettings set \
+                --min-pwd-length=8 --complexity=off \
+                --account-lockout-threshold=5 --account-lockout-duration=30 --reset-account-lockout-after=30 >/dev/null 2>&1 || true
+
+            samba-tool group add "$HQ_GROUP" >/dev/null 2>&1 || true
+
+            local i missing_any=0
             for i in 1 2 3 4 5; do
                 if ! samba-tool user show "hquser${i}" >/dev/null 2>&1; then
                     local u_out
                     u_out="$(samba-tool user create "hquser${i}" "$HQ_USER_PASS" --must-change-at-next-login=no 2>&1)" || {
-                        last_err="$(printf '%s\n' "$u_out" | tail -n 1)"
+                        u_out="$(samba-tool user create "hquser${i}" "$HQ_USER_PASS" 2>&1)" || {
+                            last_err="$(printf '%s\n' "$u_out" | tail -n 1)"
+                            missing_any=1
+                        }
                     }
                 fi
-                samba-tool user setpassword "hquser${i}" --newpassword="$HQ_USER_PASS" >/dev/null 2>&1 || true
-                local g_out
-                g_out="$(samba-tool group addmembers "$HQ_GROUP" "hquser${i}" 2>&1)" || {
-                    last_err="$(printf '%s\n' "$g_out" | tail -n 1)"
-                }
+                if samba-tool user show "hquser${i}" >/dev/null 2>&1; then
+                    samba-tool user setpassword "hquser${i}" --newpassword="$HQ_USER_PASS" >/dev/null 2>&1 || true
+                    local g_out
+                    g_out="$(samba-tool group addmembers "$HQ_GROUP" "hquser${i}" 2>&1)" || {
+                        last_err="$(printf '%s\n' "$g_out" | tail -n 1)"
+                    }
+                fi
             done
 
-            if samba-tool user list 2>/dev/null | grep -qx "hquser1" && samba-tool group listmembers "$HQ_GROUP" 2>/dev/null | grep -q "hquser1"; then
+            if [ "$missing_any" -eq 0 ] && samba-tool user list 2>/dev/null | grep -qx "hquser5" && samba-tool group listmembers "$HQ_GROUP" 2>/dev/null | grep -q "hquser1"; then
                 return 0
             fi
             sleep 2
@@ -755,11 +765,6 @@ EOF
         dc_log "Шаг 6/6: запуск службы Samba и создание группы '${HQ_GROUP}' + пользователей hquser1..5"
         ensure_samba_service_running
         ensure_samba_dns_and_listen
-
-        samba-tool domain passwordsettings set \
-            --min-pwd-length=8 --complexity=off \
-            --account-lockout-threshold=5 --account-lockout-duration=30 --reset-account-lockout-after=30 >/dev/null 2>&1 || \
-            samba-tool domain passwordsettings set --min-pwd-length=8 --account-lockout-threshold=5 >/dev/null 2>&1 || true
 
         local prov_err=""
         if prov_err="$(provision_hq_users_and_group)" && samba-tool group listmembers "$HQ_GROUP" >/dev/null 2>&1; then
@@ -1009,8 +1014,8 @@ EOF
         local isp_ping="no" isp_chrony="no" isp_ipt="no" isp_nginx="no" isp_reasons=()
         ping -c 1 -W 2 "$IP_ISP_EXT" >/dev/null 2>&1 && isp_ping="yes" || isp_reasons+=("нет ping до $IP_ISP_EXT")
 
-        if ssh_key_only "$SSH_PORT_ISP" "$USER_ISP@$IP_ISP_EXT" "sudo bash -s -- '$UPSTREAM_NTP' '$ISP_STRATUM' '$IP_HQ_SRV' '$IP_BR_SRV' '$PROXY_USER' '$PROXY_PASS'" <<'REMOTE_ISP_EOF' >/dev/null 2>&1
-set -e
+        local isp_remote_out=""
+        isp_remote_out="$(ssh_key_only "$SSH_PORT_ISP" "$USER_ISP@$IP_ISP_EXT" "sudo bash -s -- '$UPSTREAM_NTP' '$ISP_STRATUM' '$IP_HQ_SRV' '$IP_BR_SRV' '$PROXY_USER' '$PROXY_PASS'" <<'REMOTE_ISP_EOF' 2>&1 || true)
 UPSTREAM_NTP="$1"
 ISP_STRATUM="$2"
 IP_HQ_SRV="$3"
@@ -1031,13 +1036,11 @@ allow 0/0
 CHR
 systemctl enable --now chronyd 2>/dev/null || systemctl enable --now chrony 2>/dev/null || true
 systemctl restart chronyd 2>/dev/null || systemctl restart chrony 2>/dev/null || true
-systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony
 
-apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y nginx apache2-utils httpd-tools 2>/dev/null || true
+apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y nginx apache2-utils httpd-tools >/dev/null 2>&1 || true
 mkdir -p /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d /etc/nginx/conf.d
 
-# Убираем конфликтующие server_name в других конфигах nginx (кроме /etc/nginx/conf.d/proxy.conf)
-for f in /etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled.d/* /etc/nginx/sites-available.d/*; do
+for f in /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled.d/* /etc/nginx/sites-available.d/*; do
     [ -f "$f" ] || continue
     [ "$f" = "/etc/nginx/conf.d/proxy.conf" ] && continue
     sed -i -E 's/\b(web|docker)\.au-team\.irpo\b//g; s/server_name[[:space:]]+;//g' "$f" 2>/dev/null || true
@@ -1085,19 +1088,36 @@ if [ -f /etc/nginx/nginx.conf ] && ! grep -q "conf\.d/\*\.conf" /etc/nginx/nginx
     sed -i '/http {/a \    include /etc/nginx/conf.d/*.conf;' /etc/nginx/nginx.conf 2>/dev/null || true
 fi
 
-nginx -t >/dev/null 2>&1 && (systemctl enable --now nginx >/dev/null 2>&1 || true; systemctl restart nginx >/dev/null 2>&1 || true)
-REMOTE_ISP_EOF
-        then
-            isp_chrony="yes"
-        else
-            isp_reasons+=("chrony/ssh на ISP сбой")
-        fi
+CHR_OK="no"
+(systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony) && CHR_OK="yes"
 
-        if ssh_key_only "$SSH_PORT_ISP" "$USER_ISP@$IP_ISP_EXT" "systemctl is-active --quiet nginx && nginx -t >/dev/null 2>&1" >/dev/null 2>&1; then
-            isp_nginx="yes"
-        else
-            isp_reasons+=("nginx не настроен/не активен на ISP")
-        fi
+NGX_TEST_OUT="$(nginx -t 2>&1 || true)"
+NGX_OK="no"
+if echo "$NGX_TEST_OUT" | grep -q "test is successful"; then
+    systemctl enable --now nginx >/dev/null 2>&1 || true
+    systemctl restart nginx >/dev/null 2>&1 || true
+    systemctl is-active --quiet nginx && NGX_OK="yes"
+fi
+
+echo "CHR_OK=${CHR_OK}"
+echo "NGX_OK=${NGX_OK}"
+echo "NGX_ERR=$(printf '%s' "$NGX_TEST_OUT" | grep -v 'conflicting server name' | tail -n 1)"
+REMOTE_ISP_EOF
+)"
+
+        local isp_chr_res="no" isp_ngx_res="no" isp_ngx_err=""
+        while IFS= read -r iline; do
+            case "$iline" in
+                CHR_OK=*)  isp_chr_res="${iline#CHR_OK=}" ;;
+                NGX_OK=*)  isp_ngx_res="${iline#NGX_OK=}" ;;
+                NGX_ERR=*) isp_ngx_err="${iline#NGX_ERR=}" ;;
+            esac
+        done <<EOF
+$isp_remote_out
+EOF
+
+        [ "$isp_chr_res" = "yes" ] && isp_chrony="yes" || isp_reasons+=("chrony/ssh на ISP сбой")
+        [ "$isp_ngx_res" = "yes" ] && isp_nginx="yes" || isp_reasons+=("nginx: ${isp_ngx_err:-не активен на ISP}")
 
         ssh_key_only "$SSH_PORT_ISP" "$USER_ISP@$IP_ISP_EXT" "sudo iptables -L >/dev/null 2>&1" >/dev/null 2>&1 && \
             isp_ipt="yes" || isp_reasons+=("iptables недоступен на ISP")
