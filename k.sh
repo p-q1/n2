@@ -610,6 +610,35 @@ EOF
         return 1
     }
 
+    ensure_samba_service_running() {
+        local svc=""
+        for candidate in samba samba-dc samba-ad-dc; do
+            if systemctl list-unit-files 2>/dev/null | grep -q "^${candidate}\.service"; then
+                svc="$candidate"
+                break
+            fi
+        done
+
+        if [ -n "$svc" ]; then
+            systemctl enable --now "$svc" >/dev/null 2>&1 || true
+            systemctl restart "$svc" >/dev/null 2>&1 || true
+        else
+            systemctl enable --now smb winbind >/dev/null 2>&1 || true
+            systemctl restart smb winbind >/dev/null 2>&1 || true
+            command -v samba >/dev/null 2>&1 && (pgrep -x samba >/dev/null 2>&1 || samba -D >/dev/null 2>&1 || true)
+        fi
+
+        local w=0
+        while [ "$w" -lt 25 ]; do
+            if samba-tool domain info "127.0.0.1" >/dev/null 2>&1 || samba-tool user list >/dev/null 2>&1; then
+                return 0
+            fi
+            sleep 2
+            w=$((w + 2))
+        done
+        return 0
+    }
+
     ensure_samba_dns_and_listen() {
         local dc_fqdn="br-srv.${SEARCH_DOMAIN}"
         local zone="${SEARCH_DOMAIN}"
@@ -635,22 +664,33 @@ EOF
     }
 
     provision_hq_users_and_group() {
+        local last_err=""
         local attempt=1
         while [ "$attempt" -le 3 ]; do
-            samba-tool group add "$HQ_GROUP" >/dev/null 2>&1 || true
+            ensure_samba_service_running
+            last_err="$(samba-tool group add "$HQ_GROUP" 2>&1 || true)"
+            local i
             for i in 1 2 3 4 5; do
                 if ! samba-tool user show "hquser${i}" >/dev/null 2>&1; then
-                    samba-tool user create "hquser${i}" "$HQ_USER_PASS" --must-change-at-next-login=no >/dev/null 2>&1 || true
+                    local u_out
+                    u_out="$(samba-tool user create "hquser${i}" "$HQ_USER_PASS" --must-change-at-next-login=no 2>&1)" || {
+                        last_err="$(printf '%s\n' "$u_out" | tail -n 1)"
+                    }
                 fi
                 samba-tool user setpassword "hquser${i}" --newpassword="$HQ_USER_PASS" >/dev/null 2>&1 || true
-                samba-tool group addmembers "$HQ_GROUP" "hquser${i}" >/dev/null 2>&1 || true
+                local g_out
+                g_out="$(samba-tool group addmembers "$HQ_GROUP" "hquser${i}" 2>&1)" || {
+                    last_err="$(printf '%s\n' "$g_out" | tail -n 1)"
+                }
             done
+
             if samba-tool user list 2>/dev/null | grep -qx "hquser1" && samba-tool group listmembers "$HQ_GROUP" 2>/dev/null | grep -q "hquser1"; then
                 return 0
             fi
             sleep 2
             attempt=$((attempt + 1))
         done
+        [ -n "$last_err" ] && echo "$last_err"
         return 1
     }
 
@@ -683,7 +723,7 @@ EOF
 
         if [ ! -f /var/lib/samba/private/sam.ldb ]; then
             dc_log "Шаг 4/6: база /var/lib/samba/private/sam.ldb не найдена — инициализация домена '${AD_REALM}' (${AD_DOMAIN})"
-            systemctl stop samba samba-dc smb smbd nmbd winbind 2>/dev/null || true
+            systemctl stop samba samba-dc samba-ad-dc smb smbd nmbd winbind 2>/dev/null || true
             rm -f /etc/samba/smb.conf 2>/dev/null || true
             rm -rf /var/lib/samba /var/cache/samba 2>/dev/null || true
             mkdir -p /var/lib/samba/sysvol
@@ -713,21 +753,7 @@ EOF
         apply_resolv_conf "127.0.0.1" "$IP_HQ_SRV"
 
         dc_log "Шаг 6/6: запуск службы Samba и создание группы '${HQ_GROUP}' + пользователей hquser1..5"
-        if systemctl is-active --quiet samba 2>/dev/null || systemctl is-active --quiet samba-dc 2>/dev/null; then
-            systemctl restart samba 2>/dev/null || systemctl restart samba-dc 2>/dev/null || true
-        else
-            systemctl enable --now samba 2>/dev/null || systemctl enable --now samba-dc 2>/dev/null || true
-        fi
-
-        local wait_s=0
-        while [ "$wait_s" -lt 20 ]; do
-            if samba-tool domain info "127.0.0.1" >/dev/null 2>&1 || [ -S /run/samba/winbindd/pipe ] || [ -f /var/lib/samba/private/sam.ldb ]; then
-                break
-            fi
-            sleep 2
-            wait_s=$((wait_s + 2))
-        done
-
+        ensure_samba_service_running
         ensure_samba_dns_and_listen
 
         samba-tool domain passwordsettings set \
@@ -735,14 +761,15 @@ EOF
             --account-lockout-threshold=5 --account-lockout-duration=30 --reset-account-lockout-after=30 >/dev/null 2>&1 || \
             samba-tool domain passwordsettings set --min-pwd-length=8 --account-lockout-threshold=5 >/dev/null 2>&1 || true
 
-        if provision_hq_users_and_group && samba-tool group listmembers "$HQ_GROUP" >/dev/null 2>&1; then
+        local prov_err=""
+        if prov_err="$(provision_hq_users_and_group)" && samba-tool group listmembers "$HQ_GROUP" >/dev/null 2>&1; then
             dc_log "Шаг 6/6: контроллер домена готов, hquser1..5 и группа '${HQ_GROUP}' проверены"
             return 0
         fi
 
-        err="$(samba-tool group listmembers "$HQ_GROUP" 2>&1 | tail -n 1 || true)"
-        dc_log "ОШИБКА создания пользователей/группы '${HQ_GROUP}': ${err:-проверь службу samba}"
-        printf -v "$reason_out_var" "samba: пользователи/группа $HQ_GROUP (${err:-проверь службу samba})"
+        [ -z "$prov_err" ] && prov_err="$(samba-tool group listmembers "$HQ_GROUP" 2>&1 | tail -n 1 || true)"
+        dc_log "ОШИБКА создания пользователей/группы '${HQ_GROUP}': ${prov_err:-проверь службу samba}"
+        printf -v "$reason_out_var" "samba: пользователи/группа $HQ_GROUP (${prov_err:-проверь службу samba})"
         return 1
     }
 
@@ -1008,6 +1035,13 @@ systemctl is-active --quiet chronyd || systemctl is-active --quiet chrony
 
 apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y nginx apache2-utils httpd-tools 2>/dev/null || true
 mkdir -p /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d /etc/nginx/conf.d
+
+# Убираем конфликтующие server_name в других конфигах nginx (кроме /etc/nginx/conf.d/proxy.conf)
+for f in /etc/nginx/nginx.conf /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled.d/* /etc/nginx/sites-available.d/*; do
+    [ -f "$f" ] || continue
+    [ "$f" = "/etc/nginx/conf.d/proxy.conf" ] && continue
+    sed -i -E 's/\b(web|docker)\.au-team\.irpo\b//g; s/server_name[[:space:]]+;//g' "$f" 2>/dev/null || true
+done
 
 if command -v htpasswd >/dev/null 2>&1; then
     htpasswd -bc /etc/nginx/.htpasswd "$PROXY_USER" "$PROXY_PASS" >/dev/null 2>&1 || true
@@ -1371,10 +1405,8 @@ REMOTE_WEB_SRV
         cli_step "ping до $IP_HQ_CLI: $cli_ping"
 
         ensure_samba_dns_and_listen
-        systemctl enable --now samba 2>/dev/null || systemctl enable --now samba-dc 2>/dev/null || true
-        systemctl restart samba 2>/dev/null || systemctl restart samba-dc 2>/dev/null || true
-        sleep 2
-        provision_hq_users_and_group || true
+        ensure_samba_service_running
+        provision_hq_users_and_group >/dev/null 2>&1 || true
 
         if [ -f /var/lib/samba/private/krb5.conf ]; then
             cli_step "копируем /var/lib/samba/private/krb5.conf на $IP_HQ_CLI..."
