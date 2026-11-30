@@ -635,14 +635,23 @@ EOF
     }
 
     provision_hq_users_and_group() {
-        samba-tool group add "$HQ_GROUP" >/dev/null 2>&1 || true
-        for i in 1 2 3 4 5; do
-            if ! samba-tool user show "hquser${i}" >/dev/null 2>&1; then
-                samba-tool user create "hquser${i}" "$HQ_USER_PASS" --must-change-at-next-login=no >/dev/null 2>&1 || true
+        local attempt=1
+        while [ "$attempt" -le 3 ]; do
+            samba-tool group add "$HQ_GROUP" >/dev/null 2>&1 || true
+            for i in 1 2 3 4 5; do
+                if ! samba-tool user show "hquser${i}" >/dev/null 2>&1; then
+                    samba-tool user create "hquser${i}" "$HQ_USER_PASS" --must-change-at-next-login=no >/dev/null 2>&1 || true
+                fi
+                samba-tool user setpassword "hquser${i}" --newpassword="$HQ_USER_PASS" >/dev/null 2>&1 || true
+                samba-tool group addmembers "$HQ_GROUP" "hquser${i}" >/dev/null 2>&1 || true
+            done
+            if samba-tool user list 2>/dev/null | grep -qx "hquser1" && samba-tool group listmembers "$HQ_GROUP" 2>/dev/null | grep -q "hquser1"; then
+                return 0
             fi
-            samba-tool user setpassword "hquser${i}" --newpassword="$HQ_USER_PASS" >/dev/null 2>&1 || true
-            samba-tool group addmembers "$HQ_GROUP" "hquser${i}" >/dev/null 2>&1 || true
+            sleep 2
+            attempt=$((attempt + 1))
         done
+        return 1
     }
 
     configure_samba_dc() {
@@ -726,16 +735,14 @@ EOF
             --account-lockout-threshold=5 --account-lockout-duration=30 --reset-account-lockout-after=30 >/dev/null 2>&1 || \
             samba-tool domain passwordsettings set --min-pwd-length=8 --account-lockout-threshold=5 >/dev/null 2>&1 || true
 
-        provision_hq_users_and_group
-
-        if samba-tool group listmembers "$HQ_GROUP" >/dev/null 2>&1; then
-            dc_log "Шаг 6/6: контроллер домена готов, группа '${HQ_GROUP}' проверена"
+        if provision_hq_users_and_group && samba-tool group listmembers "$HQ_GROUP" >/dev/null 2>&1; then
+            dc_log "Шаг 6/6: контроллер домена готов, hquser1..5 и группа '${HQ_GROUP}' проверены"
             return 0
         fi
 
         err="$(samba-tool group listmembers "$HQ_GROUP" 2>&1 | tail -n 1 || true)"
-        dc_log "ОШИБКА проверки группы '${HQ_GROUP}': ${err:-проверь службу samba}"
-        printf -v "$reason_out_var" "samba: группа $HQ_GROUP (${err:-проверь службу samba})"
+        dc_log "ОШИБКА создания пользователей/группы '${HQ_GROUP}': ${err:-проверь службу samba}"
+        printf -v "$reason_out_var" "samba: пользователи/группа $HQ_GROUP (${err:-проверь службу samba})"
         return 1
     }
 
@@ -839,7 +846,6 @@ EOF
             cp -f /root/testapp/compose.yaml /root/docker-compose.yml
         fi
 
-        # Всегда останавливаем старые контейнеры, чтобы они не держали порт 8081/8080 со старой конфигурацией
         docker stop $(docker ps -aq) 2>/dev/null || true
         docker rm -f testapp site db 2>/dev/null || true
 
@@ -1010,7 +1016,7 @@ else
 fi
 chmod 0640 /etc/nginx/.htpasswd
 
-cat > /etc/nginx/sites-available.d/proxy.conf <<NGX
+cat > /etc/nginx/conf.d/proxy.conf <<NGX
 server {
     listen 80;
     server_name web.au-team.irpo;
@@ -1038,8 +1044,13 @@ server {
     }
 }
 NGX
+cp -f /etc/nginx/conf.d/proxy.conf /etc/nginx/sites-available.d/proxy.conf
 ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/proxy.conf 2>/dev/null || true
-ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/conf.d/proxy.conf 2>/dev/null || true
+
+if [ -f /etc/nginx/nginx.conf ] && ! grep -q "conf\.d/\*\.conf" /etc/nginx/nginx.conf; then
+    sed -i '/http {/a \    include /etc/nginx/conf.d/*.conf;' /etc/nginx/nginx.conf 2>/dev/null || true
+fi
+
 nginx -t >/dev/null 2>&1 && (systemctl enable --now nginx >/dev/null 2>&1 || true; systemctl restart nginx >/dev/null 2>&1 || true)
 REMOTE_ISP_EOF
         then
@@ -1048,7 +1059,7 @@ REMOTE_ISP_EOF
             isp_reasons+=("chrony/ssh на ISP сбой")
         fi
 
-        if ssh_key_only "$SSH_PORT_ISP" "$USER_ISP@$IP_ISP_EXT" "systemctl is-active --quiet nginx || nginx -t >/dev/null 2>&1" >/dev/null 2>&1; then
+        if ssh_key_only "$SSH_PORT_ISP" "$USER_ISP@$IP_ISP_EXT" "systemctl is-active --quiet nginx && nginx -t >/dev/null 2>&1" >/dev/null 2>&1; then
             isp_nginx="yes"
         else
             isp_reasons+=("nginx не настроен/не активен на ISP")
@@ -1331,17 +1342,17 @@ else
 fi
 chmod 0644 /var/www/html/index.php 2>/dev/null || true
 
-cp -f /var/www/html/index.php /var/www/httpd2/htdocs/ 2>/dev/null || true
-[ -f /var/www/html/logo.png ] && cp -f /var/www/html/logo.png /var/www/httpd2/htdocs/ 2>/dev/null || true
+cp -f /var/www/html/index.php /var/www/httpd2/htdocs/index.php 2>/dev/null || true
+[ -f /var/www/html/logo.png ] && cp -f /var/www/html/logo.png /var/www/httpd2/htdocs/logo.png 2>/dev/null || true
 
 systemctl enable --now httpd2 >/dev/null 2>&1 || systemctl enable --now apache2 >/dev/null 2>&1 || true
 systemctl restart httpd2 >/dev/null 2>&1 || systemctl restart apache2 >/dev/null 2>&1 || true
 REMOTE_WEB_SRV
             local web_out
             web_out="$(ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
-                "(systemctl is-active --quiet httpd2 || systemctl is-active --quiet apache2) && echo WEB_OK=yes || echo WEB_OK=no" \
+                "(systemctl is-active --quiet httpd2 || systemctl is-active --quiet apache2) && [ -f /var/www/html/index.php ] && echo WEB_OK=yes || echo WEB_OK=no" \
                 2>/dev/null || true)"
-            [[ "$web_out" == *"WEB_OK=yes"* ]] && hqsrv_web="yes" || hqsrv_reasons+=("web-сервер не активен")
+            [[ "$web_out" == *"WEB_OK=yes"* ]] && hqsrv_web="yes" || hqsrv_reasons+=("web-сервер или index.php не готов")
         fi
 
         local hqsrv_r=""
@@ -1363,7 +1374,7 @@ REMOTE_WEB_SRV
         systemctl enable --now samba 2>/dev/null || systemctl enable --now samba-dc 2>/dev/null || true
         systemctl restart samba 2>/dev/null || systemctl restart samba-dc 2>/dev/null || true
         sleep 2
-        provision_hq_users_and_group
+        provision_hq_users_and_group || true
 
         if [ -f /var/lib/samba/private/krb5.conf ]; then
             cli_step "копируем /var/lib/samba/private/krb5.conf на $IP_HQ_CLI..."
