@@ -1,5 +1,5 @@
 #!/bin/bash
-# Модуль 2 — Демо 2027 (ALT Linux, Задания 1-11)
+# Модуль 2 — Демо 2027 (ALT Linux, Задания 1-9)
 # Запуск: source /путь/к/скрипту.sh
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -54,8 +54,8 @@ mod2_run() {
     local HQ_GROUP="hq"
     local HQ_USER_PASS="P@ssw0rd123"
 
-    local RAID_DEV="/dev/md1"
-    local RAID_LEVEL="1"
+    local RAID_DEV="/dev/md0"
+    local RAID_LEVEL="0"
     local RAID_DISK_COUNT="2"
     local RAID_DISKS=()
     local RAID_FS="ext4"
@@ -64,7 +64,7 @@ mod2_run() {
     local CLI_NFS_MOUNT="/mnt/nfs"
 
     local WEB_DB_NAME="webdb"
-    local WEB_DB_USER="web1c"
+    local WEB_DB_USER="web"
     local WEB_DB_PASS="P@ssw0rd"
     local COMPOSE_DB_NAME="testdb1"
     local COMPOSE_DB_USER="test1c"
@@ -72,7 +72,7 @@ mod2_run() {
     local PROXY_USER="Kharitone"
     local PROXY_PASS="P@ssw0rd"
 
-    local ISP_STRATUM="6"
+    local ISP_STRATUM="5"
     local UPSTREAM_NTP="pool.ntp.org"
     local ISO_PATH="/dev/sr0"
     local ISO_MOUNT="/mnt/iso"
@@ -634,6 +634,17 @@ EOF
         fi
     }
 
+    provision_hq_users_and_group() {
+        samba-tool group add "$HQ_GROUP" >/dev/null 2>&1 || true
+        for i in 1 2 3 4 5; do
+            if ! samba-tool user show "hquser${i}" >/dev/null 2>&1; then
+                samba-tool user create "hquser${i}" "$HQ_USER_PASS" --must-change-at-next-login=no >/dev/null 2>&1 || true
+            fi
+            samba-tool user setpassword "hquser${i}" --newpassword="$HQ_USER_PASS" >/dev/null 2>&1 || true
+            samba-tool group addmembers "$HQ_GROUP" "hquser${i}" >/dev/null 2>&1 || true
+        done
+    }
+
     configure_samba_dc() {
         local reason_out_var="$1"
         local err="" prov_out="" prov_rc=0
@@ -715,12 +726,7 @@ EOF
             --account-lockout-threshold=5 --account-lockout-duration=30 --reset-account-lockout-after=30 >/dev/null 2>&1 || \
             samba-tool domain passwordsettings set --min-pwd-length=8 --account-lockout-threshold=5 >/dev/null 2>&1 || true
 
-        samba-tool group add "$HQ_GROUP" >/dev/null 2>&1 || true
-        for i in 1 2 3 4 5; do
-            samba-tool user create "hquser${i}" "$HQ_USER_PASS" --must-change-at-next-login=no >/dev/null 2>&1 || \
-                samba-tool user setpassword "hquser${i}" --newpassword="$HQ_USER_PASS" >/dev/null 2>&1 || true
-            samba-tool group addmembers "$HQ_GROUP" "hquser${i}" >/dev/null 2>&1 || true
-        done
+        provision_hq_users_and_group
 
         if samba-tool group listmembers "$HQ_GROUP" >/dev/null 2>&1; then
             dc_log "Шаг 6/6: контроллер домена готов, группа '${HQ_GROUP}' проверена"
@@ -776,12 +782,31 @@ EOF
         systemctl enable --now docker 2>/dev/null || true
         systemctl restart docker 2>/dev/null || true
 
-        # Удаляем старые зависшие/битые контейнеры testapp / site / db
-        docker rm -f testapp site db 2>/dev/null || true
-        docker ps -a --format '{{.ID}} {{.Names}}' | awk '$2 ~ /^testapp|^site|^db/ {print $1}' | xargs -r docker rm -f 2>/dev/null || true
+        local found_compose="" found_tar_dir=""
+        if [ -d "$ISO_MOUNT" ]; then
+            found_compose="$(find "$ISO_MOUNT" -maxdepth 3 \( -name 'compose.yaml' -o -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \) 2>/dev/null | head -n 1 || true)"
+            found_tar_dir="$(find "$ISO_MOUNT" -maxdepth 3 -name '*.tar' -exec dirname {} \; 2>/dev/null | head -n 1 || true)"
+        fi
+
+        if [ -n "${found_tar_dir:-}" ] && [ -d "$found_tar_dir" ]; then
+            for img in "$found_tar_dir"/*.tar; do
+                [ -f "$img" ] && docker load -i "$img" >/dev/null 2>&1 || true
+            done
+        fi
 
         mkdir -p /root/testapp
-        cat > /root/testapp/docker-compose.yml <<EOF
+        if [ -n "${found_compose:-}" ] && [ -f "$found_compose" ]; then
+            cp -f "$found_compose" /root/testapp/compose.yaml
+            cp -f "$found_compose" /root/testapp/docker-compose.yml
+            cp -f "$found_compose" /root/compose.yaml
+            cp -f "$found_compose" /root/docker-compose.yml
+            if [ -d "$(dirname "$found_compose")/docker" ]; then
+                cp -a "$(dirname "$found_compose")/docker/." /root/testapp/ 2>/dev/null || true
+            fi
+            sed -i 's/"8081:80"/"8080:80"/g; s/8081:80/8080:80/g; s/127.0.0.1:8081:80/8080:80/g' \
+                /root/testapp/compose.yaml /root/testapp/docker-compose.yml /root/compose.yaml /root/docker-compose.yml 2>/dev/null || true
+        else
+            cat > /root/testapp/compose.yaml <<EOF
 services:
   db:
     image: mariadb:11
@@ -802,55 +827,40 @@ services:
     depends_on:
       - db
     ports:
-      - "8081:80"
+      - "8080:80"
     command: >
       sh -c "mkdir -p /srv/www && printf '<html><body><h1>Очень нужный и важный сайт</h1><p>DB: ${COMPOSE_DB_NAME} / ${COMPOSE_DB_USER}</p></body></html>\n' > /srv/www/index.html && python3 -m http.server 80 -d /srv/www"
 
 volumes:
   db_data:
 EOF
-        cp -f /root/testapp/docker-compose.yml /root/docker-compose.yml
-
-        local found_compose="" found_tar_dir=""
-        if [ -d "$ISO_MOUNT" ]; then
-            found_compose="$(find "$ISO_MOUNT" -maxdepth 3 \( -name 'compose.yaml' -o -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \) 2>/dev/null | head -n 1 || true)"
-            found_tar_dir="$(find "$ISO_MOUNT" -maxdepth 3 -name '*.tar' -exec dirname {} \; 2>/dev/null | head -n 1 || true)"
+            cp -f /root/testapp/compose.yaml /root/testapp/docker-compose.yml
+            cp -f /root/testapp/compose.yaml /root/compose.yaml
+            cp -f /root/testapp/compose.yaml /root/docker-compose.yml
         fi
 
-        if [ -n "${found_tar_dir:-}" ] && [ -d "$found_tar_dir" ]; then
-            for img in "$found_tar_dir"/*.tar; do
-                [ -f "$img" ] && docker load -i "$img" >/dev/null 2>&1 || true
-            done
-        fi
-
-        if [ -n "${found_compose:-}" ] && [ -f "$found_compose" ]; then
-            cp -f "$found_compose" /root/testapp/docker-compose.yml
-            cp -f "$found_compose" /root/docker-compose.yml
-            if [ -d "$(dirname "$found_compose")/docker" ]; then
-                cp -a "$(dirname "$found_compose")/docker/." /root/testapp/ 2>/dev/null || true
-            fi
-        fi
+        # Всегда останавливаем старые контейнеры, чтобы они не держали порт 8081/8080 со старой конфигурацией
+        docker stop $(docker ps -aq) 2>/dev/null || true
+        docker rm -f testapp site db 2>/dev/null || true
 
         local comp_out="" comp_rc=1
-        comp_out="$(cd /root/testapp && docker compose -f docker-compose.yml -p testapp up -d --remove-orphans 2>&1)"
+        comp_out="$(cd /root/testapp && docker compose -f compose.yaml -p testapp up -d --remove-orphans 2>&1)"
         comp_rc=$?
 
         if [ "$comp_rc" -ne 0 ]; then
-            # Fallback: запускаем контейнер site на 8081 напрямую, чтобы docker.au-team.irpo всегда открывался
-            docker rm -f site 2>/dev/null || true
             mkdir -p /root/testapp/www
             printf '<html><body><h1>Очень нужный и важный сайт</h1><p>DB: %s / %s</p></body></html>\n' \
                 "$COMPOSE_DB_NAME" "$COMPOSE_DB_USER" > /root/testapp/www/index.html
-            if command -v python3 >/dev/null 2>&1; then
-                comp_out="$(docker run -d --name site -p 8081:80 --restart unless-stopped \
-                    -v /root/testapp/www:/srv/www:ro python:3-slim \
-                    python3 -m http.server 80 -d /srv/www 2>&1)"
-                comp_rc=$?
-            fi
+            local run_img="python:3.12-alpine"
+            docker image inspect python:3.12-alpine >/dev/null 2>&1 || run_img="python:3-slim"
+            comp_out="$(docker run -d --name site -p 8080:80 --restart unless-stopped \
+                -v /root/testapp/www:/srv/www:ro "$run_img" \
+                python3 -m http.server 80 -d /srv/www 2>&1)"
+            comp_rc=$?
         fi
 
         sleep 2
-        if [ "$comp_rc" -eq 0 ] && docker ps --format '{{.Status}}' | grep -qE '^Up'; then
+        if [ "$comp_rc" -eq 0 ] && curl -fsS -m 5 http://127.0.0.1:8080 >/dev/null 2>&1; then
             echo "OK"
             return 0
         fi
@@ -861,7 +871,7 @@ EOF
 
     run_br_srv_orchestration() {
         clear
-        echo "=== МОДУЛЬ 2: ЦЕНТРАЛЬНАЯ НАСТРОЙКА С BR-SRV (ЗАДАНИЯ 1-11) ==="
+        echo "=== МОДУЛЬ 2: ЦЕНТРАЛЬНАЯ НАСТРОЙКА С BR-SRV (ЗАДАНИЯ 1-9) ==="
 
         IP_BR_SRV=$(ask "IP-адрес BR-SRV" "$IP_BR_SRV")
         IP_HQ_SRV=$(ask "IP-адрес HQ-SRV" "$IP_HQ_SRV")
@@ -961,7 +971,7 @@ EOF
         [ "${#br_reasons[@]}" -gt 0 ] && br_reason_str="$(printf '%s; ' "${br_reasons[@]}")" && br_reason_str="${br_reason_str%; }"
         summary_block "ПОДКЛЮЧЕНИЕ BR-SRV (LOCAL)" "$br_reason_str" "samba - $samba_ok" "docker - $docker_ok" "chrony - $chrony_br_ok"
 
-        # 2. BR-SRV -> ISP (Chrony stratum + Nginx reverse proxy + Basic Auth)
+        # 2. BR-SRV -> ISP (Chrony stratum 5 + Nginx reverse proxy + Basic Auth)
         log "ПОДКЛЮЧЕНИЕ BR-SRV -> ISP"
         local isp_ping="no" isp_chrony="no" isp_ipt="no" isp_nginx="no" isp_reasons=()
         ping -c 1 -W 2 "$IP_ISP_EXT" >/dev/null 2>&1 && isp_ping="yes" || isp_reasons+=("нет ping до $IP_ISP_EXT")
@@ -1021,7 +1031,7 @@ server {
     server_name docker.au-team.irpo;
 
     location / {
-        proxy_pass http://${IP_BR_SRV}:8081;
+        proxy_pass http://${IP_BR_SRV}:8080;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1080,10 +1090,10 @@ EOF
 set -e
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 grep -q '^net.ipv4.ip_forward=1' /etc/sysctl.conf || echo 'net.ipv4.ip_forward=1' >> /etc/sysctl.conf
-for p in 8081 8080 2011 2027; do
-    iptables -t nat -C PREROUTING -p tcp --dport \$p -j DNAT --to-destination $IP_HQ_SRV:80 2>/dev/null || \
-        iptables -t nat -I PREROUTING 1 -p tcp --dport \$p -j DNAT --to-destination $IP_HQ_SRV:80
-done
+iptables -t nat -C PREROUTING -p tcp --dport 8080 -j DNAT --to-destination $IP_HQ_SRV:80 2>/dev/null || \
+    iptables -t nat -I PREROUTING 1 -p tcp --dport 8080 -j DNAT --to-destination $IP_HQ_SRV:80
+iptables -t nat -C PREROUTING -p tcp --dport 2027 -j DNAT --to-destination $IP_HQ_SRV:$SSH_PORT_HQ_SRV 2>/dev/null || \
+    iptables -t nat -I PREROUTING 1 -p tcp --dport 2027 -j DNAT --to-destination $IP_HQ_SRV:$SSH_PORT_HQ_SRV
 iptables -t nat -C POSTROUTING -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -j MASQUERADE
 iptables -P FORWARD ACCEPT
 mkdir -p /etc/sysconfig
@@ -1128,12 +1138,8 @@ EOF
 set -e
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
 grep -q '^net.ipv4.ip_forward=1' /etc/sysctl.conf || echo 'net.ipv4.ip_forward=1' >> /etc/sysctl.conf
-iptables -t nat -C PREROUTING -p tcp --dport 8081 -j DNAT --to-destination $IP_BR_SRV:8081 2>/dev/null || \
-    iptables -t nat -I PREROUTING 1 -p tcp --dport 8081 -j DNAT --to-destination $IP_BR_SRV:8081
-iptables -t nat -C PREROUTING -p tcp --dport 8080 -j DNAT --to-destination $IP_BR_SRV:8081 2>/dev/null || \
-    iptables -t nat -I PREROUTING 1 -p tcp --dport 8080 -j DNAT --to-destination $IP_BR_SRV:8081
-iptables -t nat -C PREROUTING -p tcp --dport 2011 -j DNAT --to-destination $IP_BR_SRV:$SSH_PORT_BR_SRV 2>/dev/null || \
-    iptables -t nat -I PREROUTING 1 -p tcp --dport 2011 -j DNAT --to-destination $IP_BR_SRV:$SSH_PORT_BR_SRV
+iptables -t nat -C PREROUTING -p tcp --dport 8080 -j DNAT --to-destination $IP_BR_SRV:8080 2>/dev/null || \
+    iptables -t nat -I PREROUTING 1 -p tcp --dport 8080 -j DNAT --to-destination $IP_BR_SRV:8080
 iptables -t nat -C PREROUTING -p tcp --dport 2027 -j DNAT --to-destination $IP_BR_SRV:$SSH_PORT_BR_SRV 2>/dev/null || \
     iptables -t nat -I PREROUTING 1 -p tcp --dport 2027 -j DNAT --to-destination $IP_BR_SRV:$SSH_PORT_BR_SRV
 iptables -t nat -C POSTROUTING -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -j MASQUERADE
@@ -1221,7 +1227,6 @@ systemctl enable --now rpcbind >/dev/null 2>&1 || true
 systemctl restart rpcbind >/dev/null 2>&1 || true
 
 : > /etc/exports
-echo "${NFS_EXPORT_DIR} *(rw,no_root_squash,sync,no_subtree_check,insecure)" >> /etc/exports
 echo "${NFS_EXPORT_DIR} ${HQ_CLI_NET}(rw,no_root_squash,sync,no_subtree_check,insecure)" >> /etc/exports
 
 systemctl enable --now nfs-server >/dev/null 2>&1 || systemctl enable --now nfsd >/dev/null 2>&1 || true
@@ -1277,28 +1282,21 @@ if [ ! -d /var/lib/mysql/mysql ] && command -v mariadb-install-db >/dev/null 2>&
     mariadb-install-db --user=mysql --ldata=/var/lib/mysql >/dev/null 2>&1 || true
 fi
 
-systemctl enable --now mariadb >/dev/null 2>&1 || systemctl enable --now mysqld >/dev/null 2>&1 || true
-systemctl restart mariadb >/dev/null 2>&1 || systemctl restart mysqld >/dev/null 2>&1 || true
+systemctl enable --now mysqld >/dev/null 2>&1 || systemctl enable --now mariadb >/dev/null 2>&1 || true
+systemctl restart mysqld >/dev/null 2>&1 || systemctl restart mariadb >/dev/null 2>&1 || true
 
-for _ in {1..10}; do
-    mariadb-admin ping >/dev/null 2>&1 && break
+for _ in {1..15}; do
+    (mariadb-admin ping >/dev/null 2>&1 || mysqladmin ping >/dev/null 2>&1) && break
     sleep 1
 done
 
-mariadb -e "CREATE DATABASE IF NOT EXISTS ${WEB_DB_NAME};" 2>/dev/null || true
+mariadb -e "CREATE DATABASE IF NOT EXISTS ${WEB_DB_NAME};" 2>/dev/null || mysql -e "CREATE DATABASE IF NOT EXISTS ${WEB_DB_NAME};" 2>/dev/null || true
+if [ -d /tmp/web_src ] && [ -f /tmp/web_src/dump.sql ]; then
+    mariadb "${WEB_DB_NAME}" < /tmp/web_src/dump.sql 2>/dev/null || mysql "${WEB_DB_NAME}" < /tmp/web_src/dump.sql 2>/dev/null || true
+fi
 mariadb -e "CREATE TABLE IF NOT EXISTS ${WEB_DB_NAME}.items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64));" 2>/dev/null || true
 mariadb -e "INSERT IGNORE INTO ${WEB_DB_NAME}.items (id, name) VALUES (1, 'HQ-SRV Ready');" 2>/dev/null || true
-mariadb -e "CREATE USER IF NOT EXISTS '${WEB_DB_USER}'@'%' IDENTIFIED BY '${WEB_DB_PASS}';" 2>/dev/null || true
-mariadb -e "CREATE USER IF NOT EXISTS '${WEB_DB_USER}'@'localhost' IDENTIFIED BY '${WEB_DB_PASS}';" 2>/dev/null || true
-mariadb -e "ALTER USER '${WEB_DB_USER}'@'%' IDENTIFIED BY '${WEB_DB_PASS}';" 2>/dev/null || true
-mariadb -e "ALTER USER '${WEB_DB_USER}'@'localhost' IDENTIFIED BY '${WEB_DB_PASS}';" 2>/dev/null || true
-mariadb -e "GRANT ALL PRIVILEGES ON ${WEB_DB_NAME}.* TO '${WEB_DB_USER}'@'%';" 2>/dev/null || true
-mariadb -e "GRANT ALL PRIVILEGES ON ${WEB_DB_NAME}.* TO '${WEB_DB_USER}'@'localhost';" 2>/dev/null || true
-mariadb -e "FLUSH PRIVILEGES;" 2>/dev/null || true
-
-if [ -d /tmp/web_src ]; then
-    [ -f /tmp/web_src/dump.sql ] && mariadb "${WEB_DB_NAME}" < /tmp/web_src/dump.sql 2>/dev/null || true
-fi
+mariadb -e "CREATE USER IF NOT EXISTS '${WEB_DB_USER}'@'%' IDENTIFIED BY '${WEB_DB_PASS}'; CREATE USER IF NOT EXISTS '${WEB_DB_USER}'@'localhost' IDENTIFIED BY '${WEB_DB_PASS}'; ALTER USER '${WEB_DB_USER}'@'%' IDENTIFIED BY '${WEB_DB_PASS}'; ALTER USER '${WEB_DB_USER}'@'localhost' IDENTIFIED BY '${WEB_DB_PASS}'; GRANT ALL PRIVILEGES ON ${WEB_DB_NAME}.* TO '${WEB_DB_USER}'@'%'; GRANT ALL PRIVILEGES ON ${WEB_DB_NAME}.* TO '${WEB_DB_USER}'@'localhost'; FLUSH PRIVILEGES;" 2>/dev/null || true
 
 mkdir -p /var/www/html /var/www/httpd2/htdocs
 rm -f /var/www/html/index.html /var/www/httpd2/htdocs/index.html 2>/dev/null || true
@@ -1311,7 +1309,7 @@ fi
 if [ ! -f /var/www/html/index.php ]; then
     cat > /var/www/html/index.php <<PHP
 <?php
-\$db_host = "localhost";
+\$db_host = "127.0.0.1";
 \$db_user = "${WEB_DB_USER}";
 \$db_pass = "${WEB_DB_PASS}";
 \$db_name = "${WEB_DB_NAME}";
@@ -1326,7 +1324,7 @@ if (\$conn->connect_error) {
 echo "</body></html>";
 PHP
 else
-    sed -i "s/DB_USER_HERE/${WEB_DB_USER}/g; s/DB_PASS_HERE/${WEB_DB_PASS}/g; s/DB_NAME_HERE/${WEB_DB_NAME}/g; s/user=web1c/user=${WEB_DB_USER}/g" /var/www/html/index.php 2>/dev/null || true
+    sed -i "s/DB_USER_HERE/${WEB_DB_USER}/g; s/DB_PASS_HERE/${WEB_DB_PASS}/g; s/DB_NAME_HERE/${WEB_DB_NAME}/g; s/user=web1c/user=${WEB_DB_USER}/g; s/web1c/${WEB_DB_USER}/g; s/localhost/127.0.0.1/g" /var/www/html/index.php 2>/dev/null || true
     if ! grep -q "${WEB_DB_NAME}" /var/www/html/index.php 2>/dev/null; then
         printf '\n<!-- %s / %s / %s -->\n' "$WEB_DB_NAME" "$WEB_DB_USER" "$WEB_DB_PASS" >> /var/www/html/index.php
     fi
@@ -1365,6 +1363,7 @@ REMOTE_WEB_SRV
         systemctl enable --now samba 2>/dev/null || systemctl enable --now samba-dc 2>/dev/null || true
         systemctl restart samba 2>/dev/null || systemctl restart samba-dc 2>/dev/null || true
         sleep 2
+        provision_hq_users_and_group
 
         if [ -f /var/lib/samba/private/krb5.conf ]; then
             cli_step "копируем /var/lib/samba/private/krb5.conf на $IP_HQ_CLI..."
@@ -1605,7 +1604,7 @@ REMOTE_CLI_EOF
             "awk -v m='$CLI_NFS_MOUNT' '\$2 == m { found=1 } END { exit (found ? 0 : 1) }' /proc/mounts" >/dev/null 2>&1; then
             cli_step "повторная проверка экспорта на $IP_HQ_SRV и монтирования на $IP_HQ_CLI..."
             ssh_key_only "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV@$IP_HQ_SRV" \
-                "sudo bash -c 'mount -a 2>/dev/null || true; mkdir -p \"$NFS_EXPORT_DIR\" && chmod 777 \"$NFS_EXPORT_DIR\"; grep -q \"^$NFS_EXPORT_DIR \" /etc/exports 2>/dev/null || echo \"$NFS_EXPORT_DIR *(rw,no_root_squash,sync,no_subtree_check,insecure)\" >> /etc/exports; systemctl enable --now rpcbind nfs-server 2>/dev/null || true; exportfs -ra 2>/dev/null || true'" \
+                "sudo bash -c 'mount -a 2>/dev/null || true; mkdir -p \"$NFS_EXPORT_DIR\" && chmod 777 \"$NFS_EXPORT_DIR\"; grep -q \"^$NFS_EXPORT_DIR \" /etc/exports 2>/dev/null || echo \"$NFS_EXPORT_DIR $HQ_CLI_NET(rw,no_root_squash,sync,no_subtree_check,insecure)\" >> /etc/exports; systemctl enable --now rpcbind nfs-server 2>/dev/null || true; exportfs -ra 2>/dev/null || true'" \
                 >/dev/null 2>&1 || true
             ssh_key_only "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI@$IP_HQ_CLI" \
                 "sudo bash -c 'mkdir -p \"$CLI_NFS_MOUNT\"; mount -t nfs -o vers=4,timeo=20,retrans=2 \"$IP_HQ_SRV:$NFS_EXPORT_DIR\" \"$CLI_NFS_MOUNT\" 2>/dev/null || mount -t nfs -o vers=3,timeo=20,retrans=2 \"$IP_HQ_SRV:$NFS_EXPORT_DIR\" \"$CLI_NFS_MOUNT\" 2>/dev/null || true'" \
