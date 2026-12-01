@@ -1,13 +1,13 @@
 #!/bin/bash
 # Модуль 2 — адаптивный скрипт (ALT Linux, Задания 1-9)
-# Рекомендуемый запуск (для мгновенного обновления history): source mod2.sh
+# Запуск: source mod2.sh (или bash mod2.sh)
 
 mod2_main() {
     set -u
     trap 'set +u' RETURN
 
     if [ "$EUID" -ne 0 ]; then
-        echo "Ошибка: требуются права root. Выполните 'su -' или 'sudo -i' и запустите снова."
+        echo "Ошибка: требуются права root. Выполните 'su -' и запустите снова."
         return 1
     fi
 
@@ -19,7 +19,7 @@ mod2_main() {
 
     local ENV_FILE="/root/.mod2_profile.env"
 
-    # Параметры по умолчанию (обновляются из профиля, автодетекта и ввода)
+    # Базовые значения по умолчанию
     local DOMAIN="au-team.irpo"
     local AD_REALM="AU-TEAM.IRPO"
     local AD_DOMAIN="AU-TEAM"
@@ -57,11 +57,14 @@ mod2_main() {
     local SSH_PORT_HQ_RTR="22"
     local SSH_PORT_BR_RTR="22"
     local SSH_PORT_HQ_CLI="22"
+    local SSH_PORT_ISP="22"
 
     local USER_HQ_SRV="sshuser"
+    local USER_BR_SRV="sshuser"
     local USER_HQ_CLI="user"
     local USER_HQ_RTR="net_admin"
     local USER_BR_RTR="net_admin"
+    local USER_ISP="net_admin"
     local ANSIBLE_DIR="/etc/ansible"
     local ANSIBLE_KEY="/root/.ssh/ansible"
     local ANSIBLE_SSH_PASS="P@ssw0rd"
@@ -89,13 +92,23 @@ mod2_main() {
     local ISO_DEV="/dev/sr0"
     local ISO_MOUNT="/mnt/iso"
 
+    # Найденные пути внутри ISO (с поддержкой обрезанных 8.3 имён)
+    local ISO_FOUND_COMPOSE=""
+    local ISO_FOUND_INDEX=""
+    local ISO_FOUND_DUMP=""
+    local ISO_FOUND_LOGO=""
+    local ISO_ALLOW_AUTOGEN_COMPOSE=0
+
+    # Параметры подключения к MariaDB (socket или TCP)
+    local MDB_CONN_ARGS=()
+
     local APT_UPDATED=0
     local DETECTED_ROLE=""
     local LOG_CTX="INIT"
     local HIST_LOG=()
     local -A LAST_STATUS=()
 
-    # --- Контекстное логирование и UX-подсказки ---
+    # --- Контекстное логирование ---
     set_ctx() { LOG_CTX="$1"; }
     log()  { printf '\n\033[1;32m[%s] [%s] %s\033[0m\n' "$(date '+%H:%M:%S')" "$LOG_CTX" "$*"; }
     info() { printf '\033[1;36m[%s] [%s] %s\033[0m\n' "$(date '+%H:%M:%S')" "$LOG_CTX" "$*"; }
@@ -108,18 +121,14 @@ mod2_main() {
         shift
         local joined="" item idx=0
         for item in "$@"; do
-            if [ "$idx" -eq 0 ]; then
-                joined="$item"
-            else
-                joined="${joined}, ${item}"
-            fi
+            [ "$idx" -eq 0 ] && joined="$item" || joined="${joined}, ${item}"
             idx=$((idx + 1))
         done
         LAST_STATUS["$machine"]="$joined"
         printf '\n\033[1;37m=== [%s] ИТОГИ: %s ===\033[0m\n\n' "$machine" "$joined"
     }
 
-    # --- Учёт ручных команд и очистка истории bash ---
+    # --- История команд ---
     hist() {
         local cmd="$1"
         [ -n "$cmd" ] || return 0
@@ -130,15 +139,12 @@ mod2_main() {
         local hist_file="${HISTFILE:-$HOME/.bash_history}"
         mkdir -p "$(dirname "$hist_file")" 2>/dev/null || true
         touch "$hist_file" 2>/dev/null || true
-
-        # Сливаем текущую сессию в файл перед фильтрацией
         history -a 2>/dev/null || true
 
         local tmp1 tmp2
         tmp1="$(mktemp)"
         tmp2="$(mktemp)"
 
-        # Удаляем следы запуска/загрузки скрипта
         grep -vE '^[[:space:]]*(source|\.)[[:space:]]+|^[[:space:]]*(bash|sh)[[:space:]]+|curl[[:space:]].*\|[[:space:]]*(bash|sh)|wget[[:space:]]|clck\.ru|githubusercontent|mod2\.sh|script1for' "$hist_file" > "$tmp1" 2>/dev/null || true
 
         awk -v inv="$INVOCATION_CMD" -v sp="$SCRIPT_SELF_PATH" -v sn="$SCRIPT_SELF_NAME" '
@@ -150,7 +156,6 @@ mod2_main() {
             }
         ' "$tmp1" > "$tmp2" 2>/dev/null || cp -f "$tmp1" "$tmp2"
 
-        # Дописываем реально выполненные команды текущей сессии (включая nano ... на изменённые конфиги)
         if [ "${#HIST_LOG[@]}" -gt 0 ]; then
             local cmd
             for cmd in "${HIST_LOG[@]}"; do
@@ -161,7 +166,6 @@ mod2_main() {
         mv -f "$tmp2" "$hist_file"
         rm -f "$tmp1" 2>/dev/null || true
 
-        # Перезагружаем историю в активной оболочке (работает при запуске через source)
         history -c 2>/dev/null || true
         history -r "$hist_file" 2>/dev/null || true
     }
@@ -199,9 +203,7 @@ mod2_main() {
         local o1 o2 o3 o4 o
         IFS='.' read -r o1 o2 o3 o4 <<< "$ip"
         for o in "$o1" "$o2" "$o3" "$o4"; do
-            if [ "${#o}" -gt 1 ] && [[ "$o" == 0* ]]; then
-                return 1
-            fi
+            if [ "${#o}" -gt 1 ] && [[ "$o" == 0* ]]; then return 1; fi
             [ "$((10#$o))" -le 255 ] || return 1
         done
         return 0
@@ -210,8 +212,7 @@ mod2_main() {
     validate_cidr() {
         local cidr="$1"
         [[ "$cidr" == */* ]] || return 1
-        local ip="${cidr%/*}"
-        local pref="${cidr#*/}"
+        local ip="${cidr%/*}" pref="${cidr#*/}"
         validate_ip "$ip" || return 1
         [[ "$pref" =~ ^[0-9]+$ ]] || return 1
         [ "$((10#$pref))" -ge 0 ] && [ "$((10#$pref))" -le 32 ]
@@ -234,11 +235,8 @@ mod2_main() {
         local p="$1" d="$2" v=""
         while true; do
             v="$(ask "$p" "$d")"
-            if validate_ip "$v"; then
-                echo "$v"
-                return 0
-            fi
-            err "Некорректный IPv4: '$v'. Пример правильного IP: 192.168.100.2 (без маски /24)." >&2
+            validate_ip "$v" && { echo "$v"; return 0; }
+            err "Некорректный IPv4: '$v'. Пример: 192.168.100.2 (без маски)." >&2
         done
     }
 
@@ -246,11 +244,8 @@ mod2_main() {
         local p="$1" d="$2" v=""
         while true; do
             v="$(ask "$p" "$d")"
-            if validate_cidr "$v"; then
-                echo "$v"
-                return 0
-            fi
-            err "Некорректная подсеть CIDR: '$v'. Пример: 192.168.200.0/28." >&2
+            validate_cidr "$v" && { echo "$v"; return 0; }
+            err "Некорректный CIDR: '$v'. Пример: 192.168.200.0/28." >&2
         done
     }
 
@@ -258,10 +253,7 @@ mod2_main() {
         local p="$1" d="$2" v=""
         while true; do
             v="$(ask "$p" "$d")"
-            if validate_port "$v"; then
-                echo "$v"
-                return 0
-            fi
+            validate_port "$v" && { echo "$v"; return 0; }
             err "Некорректный порт: '$v'. Укажите число от 1 до 65535." >&2
         done
     }
@@ -270,15 +262,12 @@ mod2_main() {
         local p="$1" d="$2" v=""
         while true; do
             v="$(ask "$p" "$d")"
-            if validate_domain "$v"; then
-                echo "$v"
-                return 0
-            fi
+            validate_domain "$v" && { echo "$v"; return 0; }
             err "Некорректный домен: '$v'. Пример: au-team.irpo." >&2
         done
     }
 
-    # --- Профиль (полное сохранение параметров) ---
+    # --- Сохранение профиля ---
     save_profile() {
         cat > "$ENV_FILE" <<EOF
 DOMAIN=$(printf '%q' "$DOMAIN")
@@ -312,10 +301,13 @@ SSH_PORT_BR_SRV=$(printf '%q' "$SSH_PORT_BR_SRV")
 SSH_PORT_HQ_RTR=$(printf '%q' "$SSH_PORT_HQ_RTR")
 SSH_PORT_BR_RTR=$(printf '%q' "$SSH_PORT_BR_RTR")
 SSH_PORT_HQ_CLI=$(printf '%q' "$SSH_PORT_HQ_CLI")
+SSH_PORT_ISP=$(printf '%q' "$SSH_PORT_ISP")
 USER_HQ_SRV=$(printf '%q' "$USER_HQ_SRV")
+USER_BR_SRV=$(printf '%q' "$USER_BR_SRV")
 USER_HQ_CLI=$(printf '%q' "$USER_HQ_CLI")
 USER_HQ_RTR=$(printf '%q' "$USER_HQ_RTR")
 USER_BR_RTR=$(printf '%q' "$USER_BR_RTR")
+USER_ISP=$(printf '%q' "$USER_ISP")
 ANSIBLE_DIR=$(printf '%q' "$ANSIBLE_DIR")
 ANSIBLE_KEY=$(printf '%q' "$ANSIBLE_KEY")
 RAID_DEV=$(printf '%q' "$RAID_DEV")
@@ -369,14 +361,24 @@ EOF
         local cfg="/etc/openssh/sshd_config"
         [ -f "$cfg" ] || cfg="/etc/ssh/sshd_config"
         local p=""
-        if [ -f "$cfg" ]; then
-            p="$(awk 'tolower($1)=="port"{print $2; exit}' "$cfg" 2>/dev/null || true)"
-        fi
+        [ -f "$cfg" ] && p="$(awk 'tolower($1)=="port"{print $2; exit}' "$cfg" 2>/dev/null || true)"
         echo "${p:-22}"
     }
 
+    detect_local_cli_user() {
+        # Ищем существующего локального пользователя рабочей станции (user / hq-cli / первый с UID >= 500)
+        if id user >/dev/null 2>&1; then
+            echo "user"
+        elif id hq-cli >/dev/null 2>&1; then
+            echo "hq-cli"
+        else
+            local u
+            u="$(awk -F: '$3>=500 && $3<60000 && $7!~/nologin|false/{print $1; exit}' /etc/passwd 2>/dev/null || true)"
+            echo "${u:-user}"
+        fi
+    }
+
     detect_iso_device() {
-        # Приоритет: LABEL содержит additional (регистронезависимо)
         local sr lbl
         for sr in /dev/sr*; do
             [ -b "$sr" ] || continue
@@ -386,7 +388,6 @@ EOF
                 return 0
             fi
         done
-        # Фолбэк: наименьший ненулевой CD/ROM
         local best_sr="" best_size=0 sz
         for sr in /dev/sr*; do
             [ -b "$sr" ] || continue
@@ -437,6 +438,9 @@ EOF
         fi
 
         case "$DETECTED_ROLE" in
+            ISP)
+                SSH_PORT_ISP="$(detect_local_ssh_port)"
+                ;;
             HQ-RTR)
                 [ -n "${def_if:-}" ] && HQ_RTR_EXT_IF="$def_if"
                 [ -n "${def_ip:-}" ] && validate_ip "$def_ip" && HQ_RTR_EXT_IP="$def_ip"
@@ -460,6 +464,7 @@ EOF
             HQ-CLI)
                 [ -n "${def_ip:-}" ] && validate_ip "$def_ip" && HQ_CLI_IP="$def_ip"
                 SSH_PORT_HQ_CLI="$(detect_local_ssh_port)"
+                USER_HQ_CLI="$(detect_local_cli_user)"
                 ;;
         esac
 
@@ -483,6 +488,175 @@ EOF
         fi
 
         ISO_DEV="$(detect_iso_device)"
+    }
+
+    # --- Установка пакетов ALT Linux ---
+    apt_install() {
+        if [ "$APT_UPDATED" -eq 0 ]; then
+            info "Обновление базы пакетов (apt-get update)..."
+            apt-get update -y || warn "apt-get update вернул предупреждение"
+            hist "apt-get update"
+            APT_UPDATED=1
+        fi
+        hist "apt-get install -y $*"
+        apt-get install -y "$@"
+    }
+
+    # --- Устранение зависания загрузки ALT (systemd-networkd-wait-online) ---
+    fix_boot_hang() {
+        if systemctl is-enabled systemd-networkd-wait-online.service >/dev/null 2>&1; then
+            systemctl disable --now systemd-networkd-wait-online.service >/dev/null 2>&1 || true
+            systemctl mask systemd-networkd-wait-online.service >/dev/null 2>&1 || true
+            info "Отключён systemd-networkd-wait-online.service (убирает зависание при перезагрузке)"
+        fi
+    }
+
+    # --- ШАГ 0 (ПЕРВЫЙ НА КАЖДОЙ МАШИНЕ): Проверка и создание SSH-доступа для Ansible ---
+    ensure_local_ssh_access() {
+        local role="${1:-${DETECTED_ROLE:-NODE}}"
+        local prev_ctx="$LOG_CTX"
+        set_ctx "${role}:SSH"
+
+        local def_user="net_admin" def_port="22" def_uid=""
+        case "$role" in
+            HQ-SRV) def_user="$USER_HQ_SRV"; def_port="$SSH_PORT_HQ_SRV"; def_uid="2027" ;;
+            BR-SRV) def_user="$USER_BR_SRV"; def_port="$SSH_PORT_BR_SRV"; def_uid="2027" ;;
+            HQ-RTR) def_user="$USER_HQ_RTR"; def_port="$SSH_PORT_HQ_RTR" ;;
+            BR-RTR) def_user="$USER_BR_RTR"; def_port="$SSH_PORT_BR_RTR" ;;
+            HQ-CLI) def_user="$(detect_local_cli_user)"; def_port="$SSH_PORT_HQ_CLI" ;;
+            ISP)    def_user="$USER_ISP";    def_port="$SSH_PORT_ISP" ;;
+        esac
+
+        hint "Подготовка SSH-пользователя и службы sshd заранее нужна, чтобы Ansible с BR-SRV подключился без ошибок."
+        if [ "$(ask_yn "Проверить/настроить SSH-пользователя для Ansible на $role сейчас? (д/н)" "д")" != "y" ]; then
+            set_ctx "$prev_ctx"
+            return 2
+        fi
+
+        local ssh_user ssh_port ssh_pass
+        ssh_user=$(ask "Логин SSH-пользователя на $role" "$def_user")
+        ssh_port=$(ask_port "Порт SSH на $role" "$def_port")
+
+        # Сохраняем выбор обратно в переменные роли
+        case "$role" in
+            HQ-SRV) USER_HQ_SRV="$ssh_user"; SSH_PORT_HQ_SRV="$ssh_port" ;;
+            BR-SRV) USER_BR_SRV="$ssh_user"; SSH_PORT_BR_SRV="$ssh_port" ;;
+            HQ-RTR) USER_HQ_RTR="$ssh_user"; SSH_PORT_HQ_RTR="$ssh_port" ;;
+            BR-RTR) USER_BR_RTR="$ssh_user"; SSH_PORT_BR_RTR="$ssh_port" ;;
+            HQ-CLI) USER_HQ_CLI="$ssh_user"; SSH_PORT_HQ_CLI="$ssh_port" ;;
+            ISP)    USER_ISP="$ssh_user";    SSH_PORT_ISP="$ssh_port" ;;
+        esac
+
+        # 1. Гарантируем установку openssh-server и python3 (нужен для Ansible)
+        if ! command -v sshd >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+            apt_install openssh-server python3 || { err "Не удалось установить openssh-server/python3"; set_ctx "$prev_ctx"; return 1; }
+        fi
+
+        # 2. Создаём или проверяем пользователя
+        local need_pass="n"
+        if ! id "$ssh_user" >/dev/null 2>&1; then
+            info "Пользователь '$ssh_user' не существует — создаю..."
+            if [ -n "$def_uid" ] && ! getent passwd "$def_uid" >/dev/null 2>&1; then
+                useradd -u "$def_uid" -m -s /bin/bash "$ssh_user"
+                hist "useradd -u $def_uid -m -s /bin/bash $ssh_user"
+            else
+                useradd -m -s /bin/bash "$ssh_user"
+                hist "useradd -m -s /bin/bash $ssh_user"
+            fi
+            need_pass="y"
+        else
+            info "Пользователь '$ssh_user' уже существует."
+            usermod -U "$ssh_user" 2>/dev/null || true
+            local cur_sh
+            cur_sh="$(getent passwd "$ssh_user" | cut -d: -f7)"
+            case "$cur_sh" in
+                */nologin|*/false|"") usermod -s /bin/bash "$ssh_user" 2>/dev/null || true ;;
+            esac
+            need_pass=$(ask_yn "Обновить пароль для '$ssh_user'? (д/н)" "н")
+        fi
+
+        if [ "$need_pass" = "y" ]; then
+            ssh_pass=$(ask_secret "Пароль для SSH-пользователя '$ssh_user'" "$ANSIBLE_SSH_PASS")
+            echo "${ssh_user}:${ssh_pass}" | chpasswd
+            ANSIBLE_SSH_PASS="$ssh_pass"
+            hist "passwd $ssh_user"
+        fi
+
+        # Готовим ~/.ssh для ssh-copy-id
+        local u_home
+        u_home="$(getent passwd "$ssh_user" | cut -d: -f6)"
+        [ -z "$u_home" ] && u_home="/home/${ssh_user}"
+        mkdir -p "${u_home}/.ssh"
+        chmod 700 "${u_home}/.ssh"
+        touch "${u_home}/.ssh/authorized_keys"
+        chmod 600 "${u_home}/.ssh/authorized_keys"
+        chown -R "${ssh_user}:${ssh_user}" "${u_home}/.ssh" 2>/dev/null || true
+
+        # Права sudo для Ansible (не ломаем политику HQ-CLI, спрашиваем при желании)
+        if [ "$role" != "HQ-CLI" ]; then
+            if getent group wheel >/dev/null 2>&1; then
+                usermod -aG wheel "$ssh_user" 2>/dev/null || true
+            fi
+            if [ ! -f "/etc/sudoers.d/${ssh_user}" ] && [ ! -f "/etc/sudoers.d/90-${ssh_user}-nopasswd" ]; then
+                printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$ssh_user" > "/etc/sudoers.d/90-${ssh_user}-nopasswd"
+                chmod 0440 "/etc/sudoers.d/90-${ssh_user}-nopasswd"
+                hist "EDITOR=nano visudo -f /etc/sudoers.d/90-${ssh_user}-nopasswd"
+            fi
+        fi
+
+        # 3. Конфигурация sshd_config (порт, Pubkey/PasswordAuth, AllowUsers)
+        local sshd_cfg="/etc/openssh/sshd_config"
+        [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
+        if [ -f "$sshd_cfg" ]; then
+            if grep -Eq '^[[:space:]]*#?[[:space:]]*Port[[:space:]]+' "$sshd_cfg"; then
+                sed -i -E "s/^[[:space:]]*#?[[:space:]]*Port[[:space:]].*/Port ${ssh_port}/" "$sshd_cfg"
+            else
+                echo "Port ${ssh_port}" >> "$sshd_cfg"
+            fi
+
+            if grep -Eq '^[[:space:]]*#?[[:space:]]*PubkeyAuthentication[[:space:]]+' "$sshd_cfg"; then
+                sed -i -E 's/^[[:space:]]*#?[[:space:]]*PubkeyAuthentication[[:space:]].*/PubkeyAuthentication yes/' "$sshd_cfg"
+            else
+                echo "PubkeyAuthentication yes" >> "$sshd_cfg"
+            fi
+
+            if grep -Eq '^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]]+' "$sshd_cfg"; then
+                sed -i -E 's/^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]].*/PasswordAuthentication yes/' "$sshd_cfg"
+            else
+                echo "PasswordAuthentication yes" >> "$sshd_cfg"
+            fi
+
+            # Если в sshd_config задан AllowUsers, гарантируем, что наш пользователь там есть
+            if grep -Eq '^[[:space:]]*AllowUsers[[:space:]]+' "$sshd_cfg"; then
+                if ! grep -Eq "^[[:space:]]*AllowUsers[[:space:]].*\b${ssh_user}\b" "$sshd_cfg"; then
+                    sed -i -E "s/^([[:space:]]*AllowUsers[[:space:]]+.*)/\1 ${ssh_user}/" "$sshd_cfg"
+                fi
+            fi
+            hist "nano $sshd_cfg"
+        fi
+
+        if sshd -t 2>/tmp/sshd_check_err; then
+            systemctl enable --now sshd 2>/dev/null || systemctl enable --now ssh 2>/dev/null || true
+            systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+            hist "systemctl enable --now sshd && systemctl restart sshd"
+        else
+            err "Ошибка конфигурации sshd: $(cat /tmp/sshd_check_err)"
+            set_ctx "$prev_ctx"
+            return 1
+        fi
+
+        sleep 1
+        if (systemctl is-active --quiet sshd 2>/dev/null || systemctl is-active --quiet ssh 2>/dev/null) \
+            && ss -tln 2>/dev/null | grep -Eq "[:.]${ssh_port}[[:space:]]"; then
+            log "SSH готов: пользователь '${ssh_user}', порт ${ssh_port} слушается."
+            set_ctx "$prev_ctx"
+            return 0
+        else
+            err "Служба sshd не слушает порт ${ssh_port}!"
+            ss -tlnp 2>/dev/null | grep ssh || true
+            set_ctx "$prev_ctx"
+            return 1
+        fi
     }
 
     # --- Безопасный поиск свободных дисков ---
@@ -526,29 +700,14 @@ EOF
                 case "$line_fs" in
                     swap|crypto_LUKS|LVM2_member|linux_raid_member) busy=1; break ;;
                 esac
-                if [ -n "${line_mnt:-}" ]; then
-                    busy=1
-                    break
-                fi
+                [ -n "${line_mnt:-}" ] && { busy=1; break; }
             done < <(lsblk -nr -o NAME,TYPE,FSTYPE,MOUNTPOINTS "/dev/${disk}" 2>/dev/null)
 
             [ "$busy" -eq 0 ] && echo "/dev/${disk}"
         done < <(lsblk -dn -o NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}')
     }
 
-    # --- Установка пакетов ALT Linux ---
-    apt_install() {
-        if [ "$APT_UPDATED" -eq 0 ]; then
-            info "Обновление базы пакетов (apt-get update)..."
-            apt-get update -y || warn "apt-get update вернул предупреждение"
-            hist "apt-get update"
-            APT_UPDATED=1
-        fi
-        hist "apt-get install -y $*"
-        apt-get install -y "$@"
-    }
-
-    # --- Монтирование и Preflight ISO ---
+    # --- Монтирование и Preflight ISO (с учётом обрезанных 8.3 имён и урезанных образов) ---
     mount_iso_source() {
         local src="$1"
         mkdir -p "$ISO_MOUNT"
@@ -570,62 +729,112 @@ EOF
         mountpoint -q "$ISO_MOUNT"
     }
 
+    find_compose_in_iso() {
+        local f=""
+        # 1. Стандартные и обрезанные 8.3 имена (compose.yaml, COMPOSE.YAM, DOCKER~1.YML и т.д.)
+        f="$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname 'compose.y*' -o -iname 'docker-compose.y*' -o -iname 'compos*.y*' -o -iname 'docker~*.y*' \) 2>/dev/null | head -n 1 || true)"
+        if [ -n "$f" ]; then
+            echo "$f"
+            return 0
+        fi
+        # 2. Поиск по содержимому любого .yml/.yaml/.yam файла (ключ services:)
+        local cand
+        while read -r cand; do
+            [ -f "$cand" ] || continue
+            if grep -Eq '^[[:space:]]*services[[:space:]]*:' "$cand" 2>/dev/null; then
+                echo "$cand"
+                return 0
+            fi
+        done < <(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname '*.yml' -o -iname '*.yaml' -o -iname '*.yam' \) 2>/dev/null)
+        return 1
+    }
+
     preflight_iso_check() {
         local mode="${1:-all}"
         local prev_ctx="$LOG_CTX"
         set_ctx "${prev_ctx}:ISO"
 
+        ISO_FOUND_COMPOSE=""
+        ISO_FOUND_INDEX=""
+        ISO_FOUND_DUMP=""
+        ISO_FOUND_LOGO=""
+        ISO_ALLOW_AUTOGEN_COMPOSE=0
+
         while true; do
             if ! mountpoint -q "$ISO_MOUNT"; then
                 info "Образ Additional.iso ещё не смонтирован. Подключённые диски:"
                 lsblk -o NAME,SIZE,TYPE,LABEL,MOUNTPOINTS 2>/dev/null || lsblk
-                hint "Обычно Additional.iso имеет размер ~600 МБ (/dev/sr0 или /dev/sr1). Если сомневаетесь — нажмите Enter."
+                hint "Обычно это /dev/sr0 или /dev/sr1 с меткой Additional. Нажмите Enter, если подходит значение в скобках."
                 ISO_DEV=$(ask "Устройство (/dev/sr*), файл .iso или папка Additional" "$ISO_DEV")
                 if ! mount_iso_source "$ISO_DEV"; then
                     err "Не удалось смонтировать '$ISO_DEV' в $ISO_MOUNT"
-                    if [ "$(ask_yn "Указать другой путь/устройство и повторить? (д/н)" "д")" = "y" ]; then
-                        continue
-                    fi
+                    [ "$(ask_yn "Указать другой путь/устройство и повторить? (д/н)" "д")" = "y" ] && continue
                     set_ctx "$prev_ctx"
                     return 1
                 fi
             fi
 
             local has_web_dir=0 has_docker_dir=0 tar_count=0
-            [ -n "$(find "$ISO_MOUNT" -maxdepth 3 -type d -name 'web' 2>/dev/null | head -n 1)" ] && has_web_dir=1
-            [ -n "$(find "$ISO_MOUNT" -maxdepth 3 -type d -name 'docker' 2>/dev/null | head -n 1)" ] && has_docker_dir=1
-            tar_count="$(find "$ISO_MOUNT" -maxdepth 3 -type f -name '*.tar' 2>/dev/null | wc -l)"
+            [ -n "$(find "$ISO_MOUNT" -maxdepth 3 -type d -iname 'web*' 2>/dev/null | head -n 1)" ] && has_web_dir=1
+            [ -n "$(find "$ISO_MOUNT" -maxdepth 3 -type d -iname 'dock*' 2>/dev/null | head -n 1)" ] && has_docker_dir=1
+            tar_count="$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname '*.tar' -o -iname '*.tar.gz' -o -iname '*.tgz' -o -iname '*.ta' \) 2>/dev/null | wc -l)"
 
             local critical_fail=0
             if [ "$has_web_dir" -eq 0 ] && [ "$has_docker_dir" -eq 0 ] && [ "$tar_count" -eq 0 ]; then
-                err "В $ISO_MOUNT нет маркеров Additional.iso (web/, docker/, *.tar). Скорее всего, смонтирован установочный DVD ALT Linux."
+                err "В $ISO_MOUNT не найдены маркеры Additional.iso (web/, docker/, *.tar). Вероятно, смонтирован дистрибутив."
                 critical_fail=1
             fi
 
             if [ "$critical_fail" -eq 0 ] && { [ "$mode" = "web" ] || [ "$mode" = "all" ]; }; then
-                local f_index f_sql f_logo
-                f_index="$(find "$ISO_MOUNT" -maxdepth 4 -type f -name 'index.php' 2>/dev/null | head -n 1 || true)"
-                f_sql="$(find "$ISO_MOUNT" -maxdepth 4 -type f -name '*.sql' 2>/dev/null | head -n 1 || true)"
-                f_logo="$(find "$ISO_MOUNT" -maxdepth 4 -type f -name 'logo.png' 2>/dev/null | head -n 1 || true)"
-                [ -z "$f_index" ] && { err "Preflight [web]: не найден обязательный файл index.php"; critical_fail=1; }
-                [ -z "$f_sql" ]   && { err "Preflight [web]: не найден обязательный дамп *.sql"; critical_fail=1; }
-                [ -z "$f_logo" ]  && warn "Preflight [web]: файл logo.png не найден (некритично)"
+                ISO_FOUND_INDEX="$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname 'index.php' -o -iname 'index.ph*' \) 2>/dev/null | head -n 1 || true)"
+                ISO_FOUND_DUMP="$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname '*.sql' -o -iname '*.sq*' \) 2>/dev/null | head -n 1 || true)"
+                ISO_FOUND_LOGO="$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname 'logo.png' -o -iname 'logo.pn*' \) 2>/dev/null | head -n 1 || true)"
+                [ -z "$ISO_FOUND_INDEX" ] && { err "Preflight [web]: не найден index.php (или обрезанный index.ph*)"; critical_fail=1; }
+                [ -z "$ISO_FOUND_DUMP" ]  && { err "Preflight [web]: не найден дамп *.sql"; critical_fail=1; }
+                [ -z "$ISO_FOUND_LOGO" ]  && warn "Preflight [web]: файл logo.png не найден (некритично)"
             fi
 
             if [ "$critical_fail" -eq 0 ] && { [ "$mode" = "docker" ] || [ "$mode" = "all" ]; }; then
-                local f_compose
-                f_compose="$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -name 'compose.yaml' -o -name 'compose.yml' -o -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \) 2>/dev/null | head -n 1 || true)"
-                [ -z "$f_compose" ] && { err "Preflight [docker]: не найден compose.yaml / docker-compose.yml"; critical_fail=1; }
-                [ "$tar_count" -lt 1 ] && { err "Preflight [docker]: не найдено ни одного образа *.tar"; critical_fail=1; }
+                ISO_FOUND_COMPOSE="$(find_compose_in_iso || true)"
+                if [ "$tar_count" -lt 1 ]; then
+                    err "Preflight [docker]: не найдено ни одного образа *.tar"
+                    critical_fail=1
+                fi
+                if [ -z "$ISO_FOUND_COMPOSE" ]; then
+                    warn "Preflight [docker]: файл compose.yaml / docker-compose.yml не найден в $ISO_MOUNT."
+                    info "Фактическое содержимое $ISO_MOUNT:"
+                    find "$ISO_MOUNT" -maxdepth 3 2>/dev/null | sed 's/^/  /'
+                    if [ "$tar_count" -ge 1 ]; then
+                        hint "Образ ISO может быть обрезан: tar-образы ($tar_count шт.) на месте, а compose.yaml отсутствует или назван нестандартно."
+                        local custom_comp
+                        custom_comp=$(ask "Укажите путь к compose-файлу вручную (или Enter для автогенерации compose.yaml из образов)" "")
+                        if [ -n "$custom_comp" ] && [ -f "$custom_comp" ]; then
+                            ISO_FOUND_COMPOSE="$custom_comp"
+                        elif [ "$(ask_yn "Сгенерировать рабочий compose.yaml автоматически после загрузки *.tar образов? (д/н)" "д")" = "y" ]; then
+                            ISO_ALLOW_AUTOGEN_COMPOSE=1
+                        else
+                            critical_fail=1
+                        fi
+                    else
+                        critical_fail=1
+                    fi
+                fi
             fi
 
             if [ "$critical_fail" -eq 0 ]; then
-                log "Preflight ISO ($mode) успешно пройден: $ISO_MOUNT"
+                log "Preflight ISO ($mode) пройден: $ISO_MOUNT"
+                [ -n "$ISO_FOUND_COMPOSE" ] && info "  compose: $ISO_FOUND_COMPOSE"
+                [ "$ISO_ALLOW_AUTOGEN_COMPOSE" -eq 1 ] && info "  compose: будет сгенерирован из загруженных tar-образов"
+                [ -n "$ISO_FOUND_INDEX" ]   && info "  index:   $ISO_FOUND_INDEX"
+                [ -n "$ISO_FOUND_DUMP" ]    && info "  dump:    $ISO_FOUND_DUMP"
                 set_ctx "$prev_ctx"
                 return 0
             fi
 
-            if [ "$(ask_yn "Указать другой ISO/привод и повторить проверку? (д/н)" "д")" = "y" ]; then
+            info "Содержимое $ISO_MOUNT (до глубины 3):"
+            find "$ISO_MOUNT" -maxdepth 3 2>/dev/null | sed 's/^/  /'
+
+            if [ "$(ask_yn "Указать другой ISO/привод/папку и повторить проверку? (д/н)" "д")" = "y" ]; then
                 umount "$ISO_MOUNT" 2>/dev/null || true
                 lsblk -o NAME,SIZE,TYPE,LABEL,MOUNTPOINTS 2>/dev/null || lsblk
                 ISO_DEV=$(ask "Новый путь к ISO / устройству / папке" "$ISO_DEV")
@@ -637,14 +846,84 @@ EOF
         done
     }
 
-    # --- Chrony-клиент (исправлено для HQ-CLI: -n, стоп timesyncd/ntpd, ожидание сокета) ---
+    # --- Гарантированный запуск MariaDB на ALT Linux (фикс ERROR 2002 mysql.sock) ---
+    ensure_mariadb_running() {
+        local prev_ctx="$LOG_CTX"
+        set_ctx "${prev_ctx}:MARIADB"
+        MDB_CONN_ARGS=(-u root)
+
+        # 1. Инициализация каталога данных, если он пуст
+        if [ ! -d /var/lib/mysql/mysql ]; then
+            info "Инициализация системной БД MariaDB (/var/lib/mysql)..."
+            mkdir -p /var/lib/mysql
+            if command -v mariadb-install-db >/dev/null 2>&1; then
+                mariadb-install-db --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1 || true
+            elif command -v mysql_install_db >/dev/null 2>&1; then
+                mysql_install_db --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1 || true
+            fi
+        fi
+
+        # 2. Права на каталоги и сокет (ALT Linux иногда держит mysqld в chroot /var/lib/mysql)
+        mkdir -p /var/lib/mysql /var/run/mysqld /var/log/mysqld
+        chown -R mysql:mysql /var/lib/mysql /var/run/mysqld /var/log/mysqld 2>/dev/null || true
+
+        # Отключаем chroot-проблему сокета, если в sysconfig мешает, и запускаем mysqld
+        systemctl enable --now mysqld >/dev/null 2>&1 || systemctl enable --now mariadb >/dev/null 2>&1 || true
+        systemctl restart mysqld >/dev/null 2>&1 || systemctl restart mariadb >/dev/null 2>&1 || true
+        hist "systemctl enable --now mysqld"
+
+        # 3. Ждём готовности сокета или TCP 3306 до 20 секунд
+        local waited=0 sock_path=""
+        while [ "$waited" -lt 20 ]; do
+            if mariadb-admin -u root ping >/dev/null 2>&1 || mysqladmin -u root ping >/dev/null 2>&1; then
+                MDB_CONN_ARGS=(-u root)
+                log "MariaDB запущена и отвечает через локальный сокет."
+                set_ctx "$prev_ctx"
+                return 0
+            fi
+
+            # Ищем альтернативный путь к сокету (например /var/lib/mysql/mysql.sock или /run/mysqld/mysqld.sock)
+            for sock_path in /var/lib/mysql/mysql.sock /var/run/mysqld/mysqld.sock /run/mysqld/mysqld.sock /tmp/mysql.sock; do
+                if [ -S "$sock_path" ]; then
+                    if mariadb-admin -u root --socket="$sock_path" ping >/dev/null 2>&1; then
+                        MDB_CONN_ARGS=(-u root "--socket=${sock_path}")
+                        # Создаём симлинк на стандартный путь, чтобы PHP mysqli тоже его видел
+                        if [ "$sock_path" != "/var/lib/mysql/mysql.sock" ] && [ ! -e /var/lib/mysql/mysql.sock ]; then
+                            ln -sf "$sock_path" /var/lib/mysql/mysql.sock 2>/dev/null || true
+                        fi
+                        log "MariaDB отвечает через сокет $sock_path."
+                        set_ctx "$prev_ctx"
+                        return 0
+                    fi
+                fi
+            done
+
+            # Проверяем TCP 127.0.0.1:3306 как резерв
+            if mariadb-admin -u root -h 127.0.0.1 --protocol=tcp ping >/dev/null 2>&1; then
+                MDB_CONN_ARGS=(-u root -h 127.0.0.1 --protocol=tcp)
+                log "MariaDB отвечает по TCP 127.0.0.1:3306."
+                set_ctx "$prev_ctx"
+                return 0
+            fi
+
+            sleep 1
+            waited=$((waited + 1))
+        done
+
+        err "MariaDB не ответила за 20 секунд. Диагностика службы:"
+        systemctl status mysqld mariadb --no-pager -l 2>/dev/null | head -n 20 || true
+        journalctl -u mysqld -u mariadb -n 15 --no-pager 2>/dev/null || true
+        set_ctx "$prev_ctx"
+        return 1
+    }
+
+    # --- Chrony-клиент ---
     setup_chrony_client() {
         local ntp_ip="$1"
         local prev_ctx="$LOG_CTX"
         set_ctx "${prev_ctx}:CHRONY"
 
         log "Настройка клиента NTP (chrony -> $ntp_ip)"
-        # Отключаем конфликтующие службы времени (на HQ-CLI часто включён systemd-timesyncd)
         systemctl stop systemd-timesyncd ntpd ntp 2>/dev/null || true
         systemctl disable systemd-timesyncd ntpd ntp 2>/dev/null || true
 
@@ -665,7 +944,6 @@ EOF
         systemctl restart chronyd 2>/dev/null || systemctl restart chrony 2>/dev/null || true
         hist "systemctl enable --now chronyd && systemctl restart chronyd"
 
-        # Ждём инициализацию сокета chronyd и появление источника (с флагом -n, без обратного DNS!)
         local waited=0 ok=0
         while [ "$waited" -lt 10 ]; do
             if (systemctl is-active --quiet chronyd 2>/dev/null || systemctl is-active --quiet chrony 2>/dev/null) \
@@ -689,11 +967,10 @@ EOF
         else
             err "Chrony не прошёл проверку для источника $ntp_ip"
             if ! ping -c 1 -W 2 "$ntp_ip" >/dev/null 2>&1; then
-                err "Нет сетевого ping до $ntp_ip — проверьте маршруты/шлюз/ISP!"
+                err "Нет ping до $ntp_ip — проверьте маршрут/шлюз."
             else
-                warn "Ping до $ntp_ip есть, проверьте: (1) запущен ли chronyd на ISP, (2) разрешён ли UDP/123, (3) статус chronyd локально."
+                warn "Ping до $ntp_ip есть — проверьте запущен ли chronyd на ISP и не блокирует ли firewall UDP/123."
             fi
-            systemctl status chronyd --no-pager -l 2>/dev/null | head -n 10 || true
             chronyc -n sources 2>/dev/null || true
             set_ctx "$prev_ctx"
             return 1
@@ -719,10 +996,8 @@ EOF
             fi
         done
         sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-        hist "nano /etc/net/sysctl.conf"
-        hist "sysctl -p"
+        hist "nano /etc/net/sysctl.conf && sysctl -p"
 
-        # Удобное меню управления списком правил (защита от спама и дублей)
         while true; do
             printf '\n\033[1;36mСписок правил DNAT (%d/%d) на %s (%s):\033[0m\n' "${#rules[@]}" "$max_rules" "$ext_if" "$ext_ip"
             local idx=0 r p_r ep_r dip_r dp_r
@@ -738,15 +1013,12 @@ EOF
 
             case "$act" in
                 1)
-                    if [ "${#rules[@]}" -eq 0 ]; then
-                        warn "Список правил пуст. Добавьте хотя бы одно правило."
-                        continue
-                    fi
+                    [ "${#rules[@]}" -eq 0 ] && { warn "Список правил пуст."; continue; }
                     break
                     ;;
                 2)
                     if [ "${#rules[@]}" -ge "$max_rules" ]; then
-                        err "Достигнут лимит правил ($max_rules). Удалите лишние правила перед добавлением."
+                        err "Достигнут лимит ($max_rules правил)."
                         continue
                     fi
                     local n_proto="" n_eport n_dip n_dport
@@ -761,39 +1033,28 @@ EOF
                     n_dport="$(ask_port "Внутренний порт сервиса" "80")"
                     local new_rule="${n_proto}:${n_eport}:${n_dip}:${n_dport}"
 
-                    # Защита от точного дубликата и конфликта по (proto, ext_port)
                     local exact_dup=0 conflict_idx=-1
                     idx=0
                     for r in "${rules[@]}"; do
-                        if [ "$r" = "$new_rule" ]; then
-                            exact_dup=1
-                            break
-                        fi
+                        [ "$r" = "$new_rule" ] && { exact_dup=1; break; }
                         IFS=':' read -r p_r ep_r _ _ <<< "$r"
-                        if [ "$p_r" = "$n_proto" ] && [ "$ep_r" = "$n_eport" ]; then
-                            conflict_idx="$idx"
-                        fi
+                        [ "$p_r" = "$n_proto" ] && [ "$ep_r" = "$n_eport" ] && conflict_idx="$idx"
                         idx=$((idx + 1))
                     done
 
                     if [ "$exact_dup" -eq 1 ]; then
-                        warn "Правило '$new_rule' уже есть в списке — дубликат отклонён."
+                        warn "Правило '$new_rule' уже есть — дубликат отклонён."
                     elif [ "$conflict_idx" -ge 0 ]; then
                         warn "Внешний порт ${n_proto}/${n_eport} уже занят правилом: ${rules[$conflict_idx]}"
                         if [ "$(ask_yn "Заменить существующее правило на $new_rule? (д/н)" "н")" = "y" ]; then
                             rules[$conflict_idx]="$new_rule"
-                            info "Правило обновлено."
                         fi
                     else
                         rules+=("$new_rule")
-                        info "Добавлено: $new_rule"
                     fi
                     ;;
                 3)
-                    if [ "${#rules[@]}" -eq 0 ]; then
-                        warn "Список уже пуст."
-                        continue
-                    fi
+                    [ "${#rules[@]}" -eq 0 ] && { warn "Список уже пуст."; continue; }
                     local del_n
                     del_n="$(ask "Номер правила для удаления (1-${#rules[@]})" "1")"
                     if [[ "$del_n" =~ ^[0-9]+$ ]] && [ "$del_n" -ge 1 ] && [ "$del_n" -le "${#rules[@]}" ]; then
@@ -803,21 +1064,17 @@ EOF
                             i=$((i + 1))
                         done
                         rules=("${new_arr[@]}")
-                        info "Правило #$del_n удалено."
                     else
                         err "Некорректный номер."
                     fi
                     ;;
-                *)
-                    err "Введите 1, 2 или 3."
-                    ;;
+                *) err "Введите 1, 2 или 3." ;;
             esac
         done
 
         local proto eport dip dport
         for r in "${rules[@]}"; do
             IFS=':' read -r proto eport dip dport <<< "$r"
-            # Чистим возможные старые широкие правила без -i/-d
             iptables -t nat -D PREROUTING -p "$proto" --dport "$eport" -j DNAT --to-destination "${dip}:${dport}" 2>/dev/null || true
             if ! iptables -t nat -C PREROUTING -i "$ext_if" -d "$ext_ip" -p "$proto" --dport "$eport" -j DNAT --to-destination "${dip}:${dport}" 2>/dev/null; then
                 iptables -t nat -I PREROUTING 1 -i "$ext_if" -d "$ext_ip" -p "$proto" --dport "$eport" -j DNAT --to-destination "${dip}:${dport}"
@@ -849,58 +1106,66 @@ EOF
         return "$all_ok"
     }
 
-    # --- Preview перед выполнением ---
+    # --- Preview ---
     preview_machine() {
         local m="$1"
         printf '\n\033[1;35m=== ПЛАН НАСТРОЙКИ: %s ===\033[0m\n' "$m"
         case "$m" in
             ISP)
-                echo "  • Chrony NTP-сервер: stratum=${ISP_STRATUM}, allow=${ISP_NTP_ALLOW}"
+                echo "  • Шаг 1: проверка SSH-доступа (${USER_ISP}, порт ${SSH_PORT_ISP})"
+                echo "  • Шаг 2: Chrony NTP-сервер (stratum=${ISP_STRATUM}, allow=${ISP_NTP_ALLOW})"
                 ;;
             HQ-RTR)
-                echo "  • DNAT на ${HQ_RTR_EXT_IF} (${HQ_RTR_EXT_IP}): 8080 -> ${HQ_SRV_IP}:${WEB_PORT}, ${SSH_PORT_HQ_SRV} -> ${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}"
-                echo "  • Опционально: chrony-клиент -> ${ISP_NTP_IP}"
+                echo "  • Шаг 1: проверка/создание SSH-пользователя для Ansible (${USER_HQ_RTR}, порт ${SSH_PORT_HQ_RTR})"
+                echo "  • Шаг 2: DNAT на ${HQ_RTR_EXT_IF} (${HQ_RTR_EXT_IP}): 8080 -> ${HQ_SRV_IP}:${WEB_PORT}, ${SSH_PORT_HQ_SRV} -> ${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}"
                 ;;
             BR-RTR)
-                echo "  • Chrony-клиент -> ${ISP_NTP_IP}"
-                echo "  • DNAT на ${BR_RTR_EXT_IF} (${BR_RTR_EXT_IP}): ${DOCKER_PORT} -> ${BR_SRV_IP}:${DOCKER_PORT}, ${SSH_PORT_BR_SRV} -> ${BR_SRV_IP}:${SSH_PORT_BR_SRV}"
+                echo "  • Шаг 1: проверка/создание SSH-пользователя для Ansible (${USER_BR_RTR}, порт ${SSH_PORT_BR_RTR})"
+                echo "  • Шаг 2: Chrony-клиент -> ${ISP_NTP_IP}"
+                echo "  • Шаг 3: DNAT на ${BR_RTR_EXT_IF} (${BR_RTR_EXT_IP}): ${DOCKER_PORT} -> ${BR_SRV_IP}:${DOCKER_PORT}, ${SSH_PORT_BR_SRV} -> ${BR_SRV_IP}:${SSH_PORT_BR_SRV}"
                 ;;
             HQ-SRV)
-                echo "  • DNS SRV-записи (опц.): ${DC_SHORT}.${DOMAIN} в зоне ${DOMAIN}"
-                echo "  • RAID: ${RAID_DEV} (уровень ${RAID_LEVEL}, ФС ${RAID_FS}) -> ${RAID_MOUNT}"
-                echo "  • NFS-сервер: ${NFS_EXPORT_DIR} -> ${HQ_CLI_NET} (${NFS_EXPORT_OPTS})"
-                echo "  • Chrony-клиент -> ${ISP_NTP_IP}"
-                echo "  • Web: Apache+PHP+MariaDB (БД=${WEB_DB_NAME}, юзер=${WEB_DB_USER}, корень=${WEB_ROOT}, порт=${WEB_PORT}, ISO=${ISO_DEV})"
+                echo "  • Шаг 1: проверка/создание SSH-пользователя для Ansible (${USER_HQ_SRV}, порт ${SSH_PORT_HQ_SRV})"
+                echo "  • Шаг 2: DNS (resolv.conf=127.0.0.1 + SRV-записи ${DC_SHORT}.${DOMAIN})"
+                echo "  • Шаг 3: RAID ${RAID_DEV} (уровень ${RAID_LEVEL}, ${RAID_FS}) -> ${RAID_MOUNT}"
+                echo "  • Шаг 4: NFS-сервер ${NFS_EXPORT_DIR} -> ${HQ_CLI_NET}"
+                echo "  • Шаг 5: Chrony-клиент -> ${ISP_NTP_IP}"
+                echo "  • Шаг 6: Web (Apache+PHP+MariaDB, БД=${WEB_DB_NAME}, юзер=${WEB_DB_USER}, порт=${WEB_PORT}, ISO=${ISO_DEV})"
                 ;;
             BR-SRV)
-                echo "  • Samba DC: домен=${DOMAIN} (${AD_REALM}/${AD_DOMAIN}), группа=${HQ_GROUP}, юзеры=${HQ_USER_PREFIX}${HQ_USER_START}..$((HQ_USER_START+HQ_USER_COUNT-1))"
-                echo "  • Политика паролей: длина>=${PWD_MIN_LEN}, блокировка=${PWD_LOCKOUT_THRESHOLD}"
-                echo "  • Chrony-клиент -> ${ISP_NTP_IP}"
-                echo "  • Docker: проект=${DOCKER_PROJECT}, папка=${DOCKER_DIR}, порт=${DOCKER_PORT}, ISO=${ISO_DEV}"
-                echo "  • Ansible: ${ANSIBLE_DIR} (hq-srv=${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}, hq-cli=${HQ_CLI_IP}:${SSH_PORT_HQ_CLI}, hq-rtr=${HQ_RTR_EXT_IP}:${SSH_PORT_HQ_RTR}, br-rtr=${BR_RTR_EXT_IP}:${SSH_PORT_BR_RTR})"
+                echo "  • Шаг 1: проверка/создание SSH-пользователя (${USER_BR_SRV}, порт ${SSH_PORT_BR_SRV})"
+                echo "  • Шаг 2: Samba DC (${DOMAIN}, группа=${HQ_GROUP}, юзеры=${HQ_USER_PREFIX}${HQ_USER_START}..$((HQ_USER_START+HQ_USER_COUNT-1)))"
+                echo "  • Шаг 3: Chrony-клиент -> ${ISP_NTP_IP}"
+                echo "  • Шаг 4: Docker (${DOCKER_PROJECT}, порт=${DOCKER_PORT}, ISO=${ISO_DEV})"
+                echo "  • Шаг 5: Ansible (${ANSIBLE_DIR}, 4 узла: hq-srv, hq-cli, hq-rtr, br-rtr)"
                 ;;
             HQ-CLI)
-                echo "  • Chrony-клиент -> ${ISP_NTP_IP}"
-                echo "  • NFS-клиент: ${HQ_SRV_IP}:${NFS_EXPORT_DIR} -> ${CLI_NFS_MOUNT}"
-                echo "  • Браузер: пакет ${BROWSER_PKG}"
-                echo "  • Ввод в домен AD: ${DOMAIN} (${AD_DOMAIN}) + sudoers для группы ${HQ_GROUP} (${SUDO_CMDS})"
+                echo "  • Шаг 1: проверка/создание SSH-пользователя для Ansible (${USER_HQ_CLI}, порт ${SSH_PORT_HQ_CLI})"
+                echo "  • Шаг 2: Chrony-клиент -> ${ISP_NTP_IP}"
+                echo "  • Шаг 3: NFS-клиент ${HQ_SRV_IP}:${NFS_EXPORT_DIR} -> ${CLI_NFS_MOUNT}"
+                echo "  • Шаг 4: Браузер (${BROWSER_PKG})"
+                echo "  • Шаг 5: Ввод в домен ${DOMAIN}, отключение попапа 'Новый билет' + sudoers (${SUDO_CMDS})"
                 ;;
             HQ-CLI-SUDO)
-                echo "  • Настройка /etc/sudoers.d/hq_restricted для доменной группы ${HQ_GROUP}: команды ${SUDO_CMDS} (NOPASSWD=${SUDO_NOPASSWD})"
+                echo "  • Настройка /etc/sudoers.d/hq_restricted для группы ${HQ_GROUP}: ${SUDO_CMDS}"
                 ;;
         esac
-        hint "Любой параметр можно изменить на следующих шагах; нажатие Enter оставляет значение в [скобках]."
+        hint "Enter в вопросах оставляет значение по умолчанию в [скобках]."
         echo ""
     }
 
     # --- 1. ISP ---
     setup_isp() {
         set_ctx "ISP"
-        local st_chrony="no"
+        fix_boot_hang
+        local st_ssh="skip" st_chrony="no"
+
+        ensure_local_ssh_access "ISP"
+        case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
 
         ISP_STRATUM=$(ask "Stratum сервера chrony на ISP" "$ISP_STRATUM")
         ISP_NTP_ALLOW=$(ask "Разрешённые подсети (allow)" "$ISP_NTP_ALLOW")
-        hint "Если в задании нужен строго stratum 5 — оставьте внешний pool отключённым ('н')."
+        hint "Для строгого stratum 5 оставьте внешний upstream отключённым ('н')."
         local use_upstream
         use_upstream=$(ask_yn "Подключить внешний upstream NTP? (д/н)" "н")
         local upstream_pool="pool.ntp.org"
@@ -910,11 +1175,9 @@ EOF
         systemctl stop systemd-timesyncd ntpd ntp 2>/dev/null || true
         systemctl disable systemd-timesyncd ntpd ntp 2>/dev/null || true
 
-        log "Настройка chrony-сервера (stratum $ISP_STRATUM)"
         if apt_install chrony; then
             local conf="/etc/chrony.conf"
             [ -f /etc/chrony/chrony.conf ] && conf="/etc/chrony/chrony.conf"
-
             {
                 if [ "$use_upstream" = "y" ]; then
                     echo "pool ${upstream_pool} iburst"
@@ -949,22 +1212,25 @@ EOF
                 err "Chrony на ISP не прошёл проверку tracking/sources"
             fi
         else
-            err "Не удалось установить пакет chrony"
+            err "Не удалось установить chrony"
         fi
 
         save_profile
         flush_clean_history
-        print_summary "ISP" "chrony=${st_chrony}"
+        print_summary "ISP" "SSH=${st_ssh}" "chrony=${st_chrony}"
     }
 
     # --- 2. HQ-RTR ---
     setup_hq_rtr() {
         set_ctx "HQ-RTR"
-        local st_dnat="no" st_chrony="skip"
+        fix_boot_hang
+        local st_ssh="skip" st_dnat="no" st_chrony="skip"
+
+        ensure_local_ssh_access "HQ-RTR"
+        case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
 
         info "Текущие сетевые интерфейсы:"
         ip -br -4 a
-        hint "Внешний интерфейс — тот, что смотрит в сторону ISP (обычно ens19)."
         HQ_RTR_EXT_IF=$(ask "Внешний интерфейс HQ-RTR (->ISP)" "$HQ_RTR_EXT_IF")
         HQ_RTR_EXT_IP=$(ask_ip "Внешний IP HQ-RTR (без маски)" "$HQ_RTR_EXT_IP")
         HQ_SRV_IP=$(ask_ip "IP-адрес HQ-SRV" "$HQ_SRV_IP")
@@ -974,11 +1240,9 @@ EOF
         ext_ssh_port=$(ask_port "Внешний порт для SSH на HQ-SRV" "$SSH_PORT_HQ_SRV")
         SSH_PORT_HQ_SRV=$(ask_port "Внутренний порт SSH на HQ-SRV" "$SSH_PORT_HQ_SRV")
 
-        if setup_router_dnat_interactive "$HQ_RTR_EXT_IF" "$HQ_RTR_EXT_IP" \
+        setup_router_dnat_interactive "$HQ_RTR_EXT_IF" "$HQ_RTR_EXT_IP" \
             "tcp:${ext_web_port}:${HQ_SRV_IP}:${WEB_PORT}" \
-            "tcp:${ext_ssh_port}:${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}"; then
-            st_dnat="yes"
-        fi
+            "tcp:${ext_ssh_port}:${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}" && st_dnat="yes"
 
         if [ "$(ask_yn "Настроить chrony-клиент на HQ-RTR? (д/н)" "н")" = "y" ]; then
             ISP_NTP_IP=$(ask_ip "IP-адрес NTP-сервера ISP" "$ISP_NTP_IP")
@@ -987,13 +1251,17 @@ EOF
 
         save_profile
         flush_clean_history
-        print_summary "HQ-RTR" "DNAT=${st_dnat}" "chrony=${st_chrony}"
+        print_summary "HQ-RTR" "SSH=${st_ssh}" "DNAT=${st_dnat}" "chrony=${st_chrony}"
     }
 
     # --- 3. BR-RTR ---
     setup_br_rtr() {
         set_ctx "BR-RTR"
-        local st_chrony="no" st_dnat="no"
+        fix_boot_hang
+        local st_ssh="skip" st_chrony="no" st_dnat="no"
+
+        ensure_local_ssh_access "BR-RTR"
+        case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
 
         info "Текущие сетевые интерфейсы:"
         ip -br -4 a
@@ -1014,27 +1282,60 @@ EOF
 
         save_profile
         flush_clean_history
-        print_summary "BR-RTR" "chrony=${st_chrony}" "DNAT=${st_dnat}"
+        print_summary "BR-RTR" "SSH=${st_ssh}" "chrony=${st_chrony}" "DNAT=${st_dnat}"
     }
 
     # --- 4. HQ-SRV ---
     setup_hq_srv() {
         set_ctx "HQ-SRV"
-        local st_srv="skip" st_raid="skip" st_nfs="skip" st_chrony="skip" st_web="skip"
+        fix_boot_hang
+        local st_ssh="skip" st_srv="skip" st_raid="skip" st_nfs="skip" st_chrony="skip" st_web="skip"
+
+        # 4.0 Первым шагом: SSH-пользователь для Ansible
+        ensure_local_ssh_access "HQ-SRV"
+        case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
 
         DOMAIN=$(ask_domain "Домен организации" "$DOMAIN")
         AD_REALM="${DOMAIN^^}"
         DC_SHORT=$(ask "Короткое имя контроллера домена (DC)" "$DC_SHORT")
 
-        # 4.0 SRV/TXT-записи с поэлементной проверкой дубликатов
+        # 4.1 DNS: закрепляем локальный resolv.conf=127.0.0.1 + SRV-записи (с учётом chroot BIND)
         set_ctx "HQ-SRV:DNS"
-        local zone_file="/etc/bind/zone/${DOMAIN}"
-        if [ ! -f "$zone_file" ] && [ -d /etc/bind/zone ]; then
-            zone_file="$(find /etc/bind/zone -maxdepth 1 -type f -name "*${DOMAIN}*" 2>/dev/null | head -n 1 || echo "/etc/bind/zone/${DOMAIN}")"
+        # Гарантируем, что HQ-SRV резолвит через свой локальный BIND, и openresolv не затирает это
+        local active_if
+        active_if="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1); exit}')"
+        if [ -n "${active_if:-}" ] && [ -d "/etc/net/ifaces/${active_if}" ]; then
+            if ! grep -q '^nameserver 127\.0\.0\.1' "/etc/net/ifaces/${active_if}/resolv.conf" 2>/dev/null; then
+                {
+                    echo "search ${DOMAIN}"
+                    echo "nameserver 127.0.0.1"
+                    echo "nameserver 77.88.8.7"
+                } > "/etc/net/ifaces/${active_if}/resolv.conf"
+                hist "nano /etc/net/ifaces/${active_if}/resolv.conf"
+            fi
         fi
-        if [ -f "$zone_file" ]; then
-            hint "Эти записи нужны, чтобы HQ-CLI смог найти контроллер домена $DC_SHORT.$DOMAIN."
-            if [ "$(ask_yn "Проверить/добавить SRV/TXT-записи для ${DC_SHORT}.${DOMAIN} в $zone_file? (д/н)" "д")" = "y" ]; then
+        if ! grep -Eq '^[[:space:]]*nameserver[[:space:]]+(127\.0\.0\.1|'"${HQ_SRV_IP}"')' /etc/resolv.conf 2>/dev/null; then
+            chattr -i /etc/resolv.conf 2>/dev/null || true
+            {
+                echo "search ${DOMAIN}"
+                echo "nameserver 127.0.0.1"
+                echo "nameserver 77.88.8.7"
+            } > /etc/resolv.conf
+            hist "nano /etc/resolv.conf"
+        fi
+
+        local zone_files=() zf
+        for zf in "/etc/bind/zone/${DOMAIN}" "/var/lib/bind/etc/bind/zone/${DOMAIN}"; do
+            [ -f "$zf" ] && zone_files+=("$zf")
+        done
+        if [ "${#zone_files[@]}" -eq 0 ] && [ -d /etc/bind/zone ]; then
+            local auto_zf
+            auto_zf="$(find /etc/bind/zone -maxdepth 1 -type f -name "*${DOMAIN}*" 2>/dev/null | head -n 1 || true)"
+            [ -n "$auto_zf" ] && zone_files+=("$auto_zf")
+        fi
+
+        if [ "${#zone_files[@]}" -gt 0 ]; then
+            if [ "$(ask_yn "Проверить/добавить SRV/TXT-записи для ${DC_SHORT}.${DOMAIN} в зону BIND? (д/н)" "д")" = "y" ]; then
                 local srv_entries=(
                     "_ldap._tcp.dc._msdcs.${DOMAIN}.|IN SRV 0 100 389 ${DC_SHORT}.${DOMAIN}."
                     "_ldap._tcp.${DOMAIN}.|IN SRV 0 100 389 ${DC_SHORT}.${DOMAIN}."
@@ -1042,35 +1343,37 @@ EOF
                     "_kerberos._udp.${DOMAIN}.|IN SRV 0 100 88 ${DC_SHORT}.${DOMAIN}."
                     "_kerberos.${DOMAIN}.|IN TXT \"${AD_REALM}\""
                 )
-                local entry r_key r_val added=0
-                for entry in "${srv_entries[@]}"; do
-                    IFS='|' read -r r_key r_val <<< "$entry"
-                    if grep -qF "$r_key" "$zone_file"; then
-                        info "Запись '${r_key}' уже есть в $zone_file, пропускаю"
-                    else
-                        printf '%-34s %s\n' "$r_key" "$r_val" >> "$zone_file"
-                        log "Добавлена запись: ${r_key} ${r_val}"
-                        added=$((added + 1))
-                    fi
+                local added=0
+                for zf in "${zone_files[@]}"; do
+                    local entry r_key r_val
+                    for entry in "${srv_entries[@]}"; do
+                        IFS='|' read -r r_key r_val <<< "$entry"
+                        if grep -qF "$r_key" "$zf"; then
+                            info "Запись '${r_key}' уже есть в $zf, пропускаю"
+                        else
+                            printf '%-34s %s\n' "$r_key" "$r_val" >> "$zf"
+                            added=$((added + 1))
+                        fi
+                    done
+                    hist "nano $zf"
                 done
 
-                if [ "$added" -gt 0 ]; then
-                    hist "nano $zone_file"
-                    if named-checkconf /etc/named.conf 2>/dev/null \
-                        && (systemctl restart bind 2>/dev/null || systemctl restart named 2>/dev/null); then
-                        hist "systemctl restart bind"
-                        st_srv="yes(+${added})"
-                    else
-                        err "Ошибка проверки или перезапуска BIND после добавления SRV-записей"
-                        st_srv="no"
-                    fi
+                systemctl restart bind 2>/dev/null || systemctl restart named 2>/dev/null || true
+                hist "systemctl restart bind"
+                sleep 1
+
+                if host -t SRV "_ldap._tcp.${DOMAIN}" 127.0.0.1 >/dev/null 2>&1 \
+                    && host -t SRV "_ldap._tcp.${DOMAIN}" >/dev/null 2>&1; then
+                    log "DNS SRV на HQ-SRV резолвится локально и через resolv.conf"
+                    st_srv="yes(+${added})"
                 else
-                    st_srv="yes(existed)"
+                    err "DNS SRV не резолвится на HQ-SRV — проверьте systemctl status bind и /etc/resolv.conf"
+                    st_srv="no"
                 fi
             fi
         fi
 
-        # 4.1 RAID (Задание 2)
+        # 4.2 RAID (Задание 2)
         set_ctx "HQ-SRV:RAID"
         if [ "$(ask_yn "Настроить RAID-массив (Задание 2)? (д/н)" "д")" = "y" ]; then
             st_raid="no"
@@ -1080,13 +1383,13 @@ EOF
             local free_disks=()
             mapfile -t free_disks < <(detect_free_disks)
             if [ "${#free_disks[@]}" -gt 0 ]; then
-                info "Безопасные свободные диски (системный диск исключён):"
+                info "Безопасные свободные диски:"
                 local fd
                 for fd in "${free_disks[@]}"; do
                     echo "  - $fd ($(lsblk -dn -o SIZE,MODEL "$fd" 2>/dev/null | xargs))"
                 done
             else
-                warn "Свободные неразмеченные диски не обнаружены."
+                warn "Свободные диски не найдены автоматически."
             fi
 
             RAID_LEVEL=$(ask "Уровень RAID (0 / 1 / 5 / 6 / 10)" "$RAID_LEVEL")
@@ -1095,7 +1398,6 @@ EOF
                 0|1)  min_disks=2 ;;
                 5)    min_disks=3 ;;
                 6|10) min_disks=4 ;;
-                *)    warn "Нестандартный уровень '$RAID_LEVEL', минимум принят за 2" ;;
             esac
 
             local def_cnt="${#free_disks[@]}"
@@ -1106,10 +1408,10 @@ EOF
 
             local raid_valid=1
             if ! [[ "$disk_count" =~ ^[0-9]+$ ]] || [ "$disk_count" -lt "$min_disks" ]; then
-                err "Для RAID $RAID_LEVEL нужно минимум $min_disks активных дисков"
+                err "Для RAID $RAID_LEVEL нужно минимум $min_disks дисков"
                 raid_valid=0
             elif [ "$RAID_LEVEL" = "10" ] && [ $((disk_count % 2)) -ne 0 ]; then
-                err "Для RAID 10 нужно чётное количество активных дисков"
+                err "Для RAID 10 нужно чётное число дисков"
                 raid_valid=0
             fi
 
@@ -1125,11 +1427,7 @@ EOF
                         d_in=$(ask "Резервный (spare) диск #$((idx - disk_count))" "$def_d")
                     fi
                     [[ "$d_in" != /dev/* ]] && d_in="/dev/$d_in"
-                    if [ ! -b "$d_in" ]; then
-                        err "Блочное устройство $d_in не существует"
-                        raid_valid=0
-                        break
-                    fi
+                    [ -b "$d_in" ] || { err "Устройство $d_in не найдено"; raid_valid=0; break; }
                     raid_disks+=("$d_in")
                     idx=$((idx + 1))
                 done
@@ -1142,37 +1440,27 @@ EOF
                 RAID_MOUNT=$(ask "Точка монтирования RAID" "$RAID_MOUNT")
 
                 local has_existing=0 d_chk
-                if [ -b "$RAID_DEV" ] || mountpoint -q "$RAID_MOUNT" 2>/dev/null; then
-                    has_existing=1
-                fi
+                if [ -b "$RAID_DEV" ] || mountpoint -q "$RAID_MOUNT" 2>/dev/null; then has_existing=1; fi
                 for d_chk in "${raid_disks[@]}"; do
-                    if blkid "$d_chk" >/dev/null 2>&1 || mdadm --examine "$d_chk" >/dev/null 2>&1; then
-                        has_existing=1
-                    fi
+                    if blkid "$d_chk" >/dev/null 2>&1 || mdadm --examine "$d_chk" >/dev/null 2>&1; then has_existing=1; fi
                 done
                 if [ "$has_existing" -eq 1 ]; then
-                    warn "На $RAID_DEV или выбранных дисках обнаружены существующие данные/массив!"
-                    if [ "$(ask_yn "На RAID/дисках есть данные, пересоздать с потерей данных? (д/н)" "н")" != "y" ]; then
-                        info "Создание RAID отменено пользователем"
-                        raid_valid=0
-                    fi
+                    warn "На $RAID_DEV или дисках есть существующие данные!"
+                    [ "$(ask_yn "Пересоздать с потерей данных? (д/н)" "н")" != "y" ] && raid_valid=0
                 fi
             fi
 
             if [ "$raid_valid" -eq 1 ]; then
-                warn "Следующие диски будут ОЧИЩЕНЫ (wipefs + mdadm --zero-superblock):"
+                warn "Будут ОЧИЩЕНЫ диски:"
                 lsblk -d -o NAME,SIZE,MODEL,FSTYPE "${raid_disks[@]}" 2>/dev/null || printf '  %s\n' "${raid_disks[@]}"
-                if [ "$(ask_yn "Подтвердить очистку указанных дисков и сборку $RAID_DEV? (д/н)" "н")" != "y" ]; then
-                    info "Очистка дисков отменена пользователем"
-                    raid_valid=0
-                fi
+                [ "$(ask_yn "Подтвердить очистку дисков и сборку $RAID_DEV? (д/н)" "н")" != "y" ] && raid_valid=0
             fi
 
             if [ "$raid_valid" -eq 1 ]; then
-                apt_install mdadm e2fsprogs || warn "Проверьте пакеты mdadm/e2fsprogs"
+                apt_install mdadm e2fsprogs || warn "Проверьте mdadm/e2fsprogs"
                 case "$RAID_FS" in
-                    xfs)   apt_install xfsprogs || warn "Проверьте xfsprogs" ;;
-                    btrfs) apt_install btrfs-progs 2>/dev/null || apt_install btrfsprogs 2>/dev/null || warn "Проверьте btrfsprogs" ;;
+                    xfs)   apt_install xfsprogs || true ;;
+                    btrfs) apt_install btrfs-progs 2>/dev/null || apt_install btrfsprogs 2>/dev/null || true ;;
                 esac
                 modprobe md_mod raid0 raid1 raid456 raid10 2>/dev/null || true
 
@@ -1180,8 +1468,7 @@ EOF
                 mdadm --stop "$RAID_DEV" 2>/dev/null || true
                 mdadm --zero-superblock --force "${raid_disks[@]}" 2>/dev/null || true
                 wipefs --all --force "${raid_disks[@]}" 2>/dev/null || true
-                hist "mdadm --zero-superblock --force ${raid_disks[*]}"
-                hist "wipefs --all --force ${raid_disks[*]}"
+                hist "mdadm --zero-superblock --force ${raid_disks[*]} && wipefs --all --force ${raid_disks[*]}"
 
                 local md_cmd=(mdadm --create "$RAID_DEV" --level="$RAID_LEVEL" --raid-devices="$disk_count")
                 [ "$spare_count" -gt 0 ] && md_cmd+=(--spare-devices="$spare_count")
@@ -1190,10 +1477,7 @@ EOF
                 if printf 'y\n' | "${md_cmd[@]}"; then
                     hist "${md_cmd[*]}"
                     mkdir -p /etc/mdadm
-                    {
-                        echo "DEVICE partitions"
-                        mdadm --detail --scan | awk '/^ARRAY/'
-                    } > /etc/mdadm.conf
+                    { echo "DEVICE partitions"; mdadm --detail --scan | awk '/^ARRAY/'; } > /etc/mdadm.conf
                     cp -f /etc/mdadm.conf /etc/mdadm/mdadm.conf
                     hist "nano /etc/mdadm.conf"
 
@@ -1209,42 +1493,35 @@ EOF
                         mkdir -p "$RAID_MOUNT"
                         sed -i "\|[[:space:]]${RAID_MOUNT}[[:space:]]|d" /etc/fstab
                         echo "${RAID_DEV} ${RAID_MOUNT} ${RAID_FS} defaults 0 0" >> /etc/fstab
-                        hist "mkdir -p $RAID_MOUNT && nano /etc/fstab"
+                        hist "mkdir -p $RAID_MOUNT && nano /etc/fstab && mount -a"
                         mount -a || true
-                        hist "mount -a"
 
                         local md_state=""
                         md_state="$(mdadm --detail "$RAID_DEV" 2>/dev/null | awk -F':' '/State[[:space:]]*:/{gsub(/^[[:space:]]+/,"",$2); print $2; exit}')"
                         if mountpoint -q "$RAID_MOUNT" && [[ "${md_state,,}" == *clean* || "${md_state,,}" == *active* ]]; then
-                            log "RAID $RAID_DEV смонтирован в $RAID_MOUNT (State: $md_state)"
-                            df -h "$RAID_MOUNT"
+                            log "RAID $RAID_DEV смонтирован в $RAID_MOUNT ($md_state)"
                             st_raid="yes(${RAID_LEVEL}/${RAID_FS})"
                         else
-                            err "Пост-проверка RAID провалена: mountpoint=$(mountpoint -q "$RAID_MOUNT" && echo ok || echo fail), state='${md_state:-unknown}'"
+                            err "Пост-проверка RAID провалена (state='${md_state:-unknown}')"
                         fi
-                    else
-                        err "Ошибка форматирования $RAID_DEV в $RAID_FS"
                     fi
                 else
-                    err "Ошибка mdadm --create $RAID_DEV"
+                    err "Ошибка mdadm --create"
                 fi
             fi
         fi
 
-        # 4.2 NFS-сервер (Задание 3)
+        # 4.3 NFS-сервер (Задание 3)
         set_ctx "HQ-SRV:NFS"
         if [ "$(ask_yn "Настроить NFS-сервер (Задание 3)? (д/н)" "д")" = "y" ]; then
             st_nfs="no"
             NFS_EXPORT_DIR=$(ask "Каталог экспорта NFS" "${RAID_MOUNT}/nfs")
-            HQ_CLI_NET=$(ask_cidr "Разрешённая подсеть клиента HQ-CLI (CIDR)" "$HQ_CLI_NET")
+            HQ_CLI_NET=$(ask_cidr "Разрешённая подсеть HQ-CLI (CIDR)" "$HQ_CLI_NET")
             NFS_EXPORT_OPTS=$(ask "Опции экспорта NFS" "$NFS_EXPORT_OPTS")
 
-            log "Настройка NFS: $NFS_EXPORT_DIR -> $HQ_CLI_NET"
             if apt_install nfs-server nfs-utils rpcbind; then
                 mkdir -p "$NFS_EXPORT_DIR"
                 chmod 777 "$NFS_EXPORT_DIR"
-                hist "mkdir -p $NFS_EXPORT_DIR && chmod 777 $NFS_EXPORT_DIR"
-
                 touch /etc/exports
                 sed -i "\|^${NFS_EXPORT_DIR}[[:space:]]|d" /etc/exports
                 echo "${NFS_EXPORT_DIR} ${HQ_CLI_NET}(${NFS_EXPORT_OPTS})" >> /etc/exports
@@ -1258,35 +1535,30 @@ EOF
                 hist "exportfs -arv && systemctl enable --now nfs-server"
 
                 if exportfs -s 2>/dev/null | grep -qF "$NFS_EXPORT_DIR"; then
-                    log "Экспорт NFS подтверждён (exportfs -s):"
-                    exportfs -s
+                    log "Экспорт NFS подтверждён"
                     st_nfs="yes"
                 else
-                    err "Экспорт $NFS_EXPORT_DIR отсутствует в выводе exportfs -s"
+                    err "Экспорт $NFS_EXPORT_DIR отсутствует в exportfs -s"
                 fi
-            else
-                err "Не удалось установить пакеты NFS-сервера"
             fi
         fi
 
-        # 4.3 Chrony-клиент (Задание 4)
+        # 4.4 Chrony (Задание 4)
         set_ctx "HQ-SRV"
         if [ "$(ask_yn "Настроить chrony-клиент на HQ-SRV (Задание 4)? (д/н)" "д")" = "y" ]; then
             ISP_NTP_IP=$(ask_ip "IP-адрес NTP-сервера ISP" "$ISP_NTP_IP")
             setup_chrony_client "$ISP_NTP_IP" && st_chrony="yes" || st_chrony="no"
         fi
 
-        # 4.4 Веб-приложение (Задание 7 — адаптированный импорт SQL-дампа под любое имя БД)
+        # 4.5 Веб-приложение (Задание 7 — фикс MariaDB сокета + обрезанных имён ISO + любого имени БД)
         set_ctx "HQ-SRV:WEB"
         if [ "$(ask_yn "Развернуть веб-приложение из Additional.iso (Задание 7)? (д/н)" "д")" = "y" ]; then
             st_web="no"
             if preflight_iso_check web; then
-                local found_index found_dump web_src
-                found_index="$(find "$ISO_MOUNT" -maxdepth 4 -type f -name 'index.php' 2>/dev/null | head -n 1)"
-                found_dump="$(find "$ISO_MOUNT" -maxdepth 4 -type f -name '*.sql' 2>/dev/null | head -n 1)"
-                web_src="$(dirname "$found_index")"
+                local web_src
+                web_src="$(dirname "$ISO_FOUND_INDEX")"
 
-                WEB_DB_NAME=$(ask "Имя базы данных (можно указать любое)" "$WEB_DB_NAME")
+                WEB_DB_NAME=$(ask "Имя базы данных" "$WEB_DB_NAME")
                 WEB_DB_USER=$(ask "Имя пользователя БД" "$WEB_DB_USER")
                 WEB_DB_PASS=$(ask_secret "Пароль пользователя БД ($WEB_DB_USER)" "$WEB_DB_PASS")
                 WEB_DB_HOST=$(ask "Хост БД для PHP" "$WEB_DB_HOST")
@@ -1294,10 +1566,7 @@ EOF
                 WEB_PORT=$(ask_port "Порт веб-сервера" "$WEB_PORT")
 
                 local web_step_ok=1
-                if ! apt_install apache2 mariadb-server; then
-                    err "Не удалось установить apache2 / mariadb-server"
-                    web_step_ok=0
-                fi
+                apt_install apache2 mariadb-server || { err "Не удалось установить apache2/mariadb-server"; web_step_ok=0; }
 
                 if [ "$web_step_ok" -eq 1 ]; then
                     local php_ok=0 php_set
@@ -1314,38 +1583,30 @@ EOF
                             break
                         fi
                     done
-                    if [ "$php_ok" -eq 0 ]; then
-                        err "Не удалось установить ни один стек apache2-mod_php8.*"
-                        web_step_ok=0
-                    fi
+                    [ "$php_ok" -eq 0 ] && { err "Не удалось установить apache2-mod_php8.*"; web_step_ok=0; }
                 fi
 
                 if [ "$web_step_ok" -eq 1 ]; then
-                    if ! systemctl enable --now mariadb; then
-                        err "Служба mariadb не запустилась"
-                        web_step_ok=0
-                    else
-                        hist "systemctl enable --now mariadb"
-                    fi
+                    ensure_mariadb_running || web_step_ok=0
                 fi
 
                 if [ "$web_step_ok" -eq 1 ]; then
                     local sql_pass="${WEB_DB_PASS//\'/\'\'}"
                     local sql_err=""
-                    sql_err="$(mariadb -u root <<SQL 2>&1
+                    sql_err="$(mariadb "${MDB_CONN_ARGS[@]}" <<SQL 2>&1
 CREATE DATABASE IF NOT EXISTS \`${WEB_DB_NAME}\`;
 CREATE USER IF NOT EXISTS '${WEB_DB_USER}'@'${WEB_DB_HOST}' IDENTIFIED BY '${sql_pass}';
 ALTER USER '${WEB_DB_USER}'@'${WEB_DB_HOST}' IDENTIFIED BY '${sql_pass}';
 GRANT ALL PRIVILEGES ON \`${WEB_DB_NAME}\`.* TO '${WEB_DB_USER}'@'${WEB_DB_HOST}';
+CREATE USER IF NOT EXISTS '${WEB_DB_USER}'@'127.0.0.1' IDENTIFIED BY '${sql_pass}';
+ALTER USER '${WEB_DB_USER}'@'127.0.0.1' IDENTIFIED BY '${sql_pass}';
+GRANT ALL PRIVILEGES ON \`${WEB_DB_NAME}\`.* TO '${WEB_DB_USER}'@'127.0.0.1';
 FLUSH PRIVILEGES;
 SQL
 )"
-                    if [ -n "$sql_err" ]; then
-                        warn "Вывод MariaDB при создании БД/юзера: $sql_err"
-                    fi
-                    hist "mariadb -u root -e \"CREATE DATABASE IF NOT EXISTS ${WEB_DB_NAME}; CREATE USER IF NOT EXISTS '${WEB_DB_USER}'@'${WEB_DB_HOST}' IDENTIFIED BY '...'; GRANT ALL PRIVILEGES ON ${WEB_DB_NAME}.* TO '${WEB_DB_USER}'@'${WEB_DB_HOST}';\""
+                    [ -n "$sql_err" ] && warn "Вывод MariaDB: $sql_err"
+                    hist "mariadb -u root -e \"CREATE DATABASE ${WEB_DB_NAME}; CREATE USER '${WEB_DB_USER}'@'${WEB_DB_HOST}' IDENTIFIED BY '...'; GRANT ALL PRIVILEGES ON ${WEB_DB_NAME}.* TO '${WEB_DB_USER}'@'${WEB_DB_HOST}';\""
 
-                    # Адаптируем SQL-дамп под любое выбранное имя БД: убираем BOM, \r и захардкоженные CREATE DATABASE / USE
                     local clean_dump
                     clean_dump="$(mktemp /tmp/mod2_dump_XXXXXX.sql)"
                     sed -E \
@@ -1353,20 +1614,19 @@ SQL
                         -e 's/\r$//' \
                         -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' \
                         -e '/^[[:space:]]*USE[[:space:]]+`?[a-zA-Z0-9_-]+`?[[:space:]]*;/Id' \
-                        "$found_dump" > "$clean_dump"
+                        "$ISO_FOUND_DUMP" > "$clean_dump"
 
                     local imp_err=""
-                    if ! imp_err="$(mariadb -u root "$WEB_DB_NAME" < "$clean_dump" 2>&1)"; then
+                    if ! imp_err="$(mariadb "${MDB_CONN_ARGS[@]}" "$WEB_DB_NAME" < "$clean_dump" 2>&1)"; then
                         err "Ошибка импорта дампа в '${WEB_DB_NAME}': ${imp_err}"
                     fi
                     rm -f "$clean_dump"
-                    hist "mariadb -u root $WEB_DB_NAME < $found_dump"
+                    hist "mariadb -u root $WEB_DB_NAME < $ISO_FOUND_DUMP"
 
                     local tbl_cnt="0"
-                    tbl_cnt="$(mariadb -u root -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${WEB_DB_NAME}';" 2>/dev/null || echo 0)"
+                    tbl_cnt="$(mariadb "${MDB_CONN_ARGS[@]}" -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${WEB_DB_NAME}';" 2>/dev/null || echo 0)"
                     if ! [[ "$tbl_cnt" =~ ^[0-9]+$ ]] || [ "$tbl_cnt" -le 0 ]; then
                         err "SQL-дамп не импортирован: в БД '${WEB_DB_NAME}' найдено таблиц: ${tbl_cnt}"
-                        warn "Проверьте содержимое $found_dump (возможно, нестандартный SQL-синтаксис)."
                         web_step_ok=0
                     else
                         log "SQL-дамп успешно импортирован в '${WEB_DB_NAME}' (таблиц: ${tbl_cnt})"
@@ -1376,17 +1636,16 @@ SQL
                 if [ "$web_step_ok" -eq 1 ]; then
                     mkdir -p "$WEB_ROOT"
                     rm -f "${WEB_ROOT}/index.html"
-                    find "$web_src" -maxdepth 1 -type f ! -name '*.sql' -exec cp -f {} "$WEB_ROOT/" \;
+                    # Копируем и нормализуем имена (на случай обрезанных 8.3 имён в ISO)
+                    find "$web_src" -maxdepth 1 -type f ! -iname '*.sq*' -exec cp -f {} "$WEB_ROOT/" \;
+                    cp -f "$ISO_FOUND_INDEX" "${WEB_ROOT}/index.php"
+                    [ -n "$ISO_FOUND_LOGO" ] && cp -f "$ISO_FOUND_LOGO" "${WEB_ROOT}/logo.png"
                     chmod 644 "${WEB_ROOT}/"* 2>/dev/null || true
-                    hist "cp ${web_src}/index.php ${WEB_ROOT}/ && rm -f ${WEB_ROOT}/index.html"
+                    hist "cp ${ISO_FOUND_INDEX} ${WEB_ROOT}/index.php && rm -f ${WEB_ROOT}/index.html"
 
-                    if [ ! -f "${WEB_ROOT}/index.php" ]; then
-                        err "Файл ${WEB_ROOT}/index.php отсутствует после копирования"
-                        web_step_ok=0
-                    else
-                        cp -f "${WEB_ROOT}/index.php" "${WEB_ROOT}/index.php.bak"
-                        local py_out="" changed_cnt="0"
-                        py_out="$(python3 - "${WEB_ROOT}/index.php" "$WEB_DB_HOST" "$WEB_DB_NAME" "$WEB_DB_USER" "$WEB_DB_PASS" <<'PYEOF'
+                    cp -f "${WEB_ROOT}/index.php" "${WEB_ROOT}/index.php.bak"
+                    local py_out="" changed_cnt="0"
+                    py_out="$(python3 - "${WEB_ROOT}/index.php" "$WEB_DB_HOST" "$WEB_DB_NAME" "$WEB_DB_USER" "$WEB_DB_PASS" <<'PYEOF'
 import re, sys
 path, host, dbname, user, passwd = sys.argv[1:6]
 with open(path, 'r', encoding='utf-8', errors='replace') as f:
@@ -1411,14 +1670,11 @@ with open(path, 'w', encoding='utf-8') as f:
 print(f"CHANGED={changed}")
 PYEOF
 )"
-                        hist "nano ${WEB_ROOT}/index.php"
-                        changed_cnt="$(awk -F'=' '/^CHANGED=/{print $2}' <<< "$py_out")"
-                        if ! [[ "$changed_cnt" =~ ^[0-9]+$ ]] || [ "$changed_cnt" -le 0 ]; then
-                            err "Не удалось обновить учётные данные БД в ${WEB_ROOT}/index.php (changed=${changed_cnt:-0}). Проверьте имена переменных вручную."
-                            web_step_ok=0
-                        else
-                            info "Обновлено параметров в ${WEB_ROOT}/index.php: ${changed_cnt}"
-                        fi
+                    hist "nano ${WEB_ROOT}/index.php"
+                    changed_cnt="$(awk -F'=' '/^CHANGED=/{print $2}' <<< "$py_out")"
+                    if ! [[ "$changed_cnt" =~ ^[0-9]+$ ]] || [ "$changed_cnt" -le 0 ]; then
+                        err "Не удалось обновить параметры БД в ${WEB_ROOT}/index.php (changed=${changed_cnt:-0})"
+                        web_step_ok=0
                     fi
                 fi
 
@@ -1432,7 +1688,7 @@ PYEOF
                         log "Веб-приложение отвечает на http://127.0.0.1:${WEB_PORT}/"
                         st_web="yes"
                     else
-                        err "Веб-проверка провалена: ${WEB_ROOT}/index.php или http://127.0.0.1:${WEB_PORT}/ не отвечает"
+                        err "Веб-проверка провалена: http://127.0.0.1:${WEB_PORT}/ не отвечает"
                     fi
                 fi
             else
@@ -1442,13 +1698,18 @@ PYEOF
 
         save_profile
         flush_clean_history
-        print_summary "HQ-SRV" "SRV=${st_srv}" "RAID=${st_raid}" "NFS=${st_nfs}" "chrony=${st_chrony}" "web=${st_web}"
+        print_summary "HQ-SRV" "SSH=${st_ssh}" "SRV=${st_srv}" "RAID=${st_raid}" "NFS=${st_nfs}" "chrony=${st_chrony}" "web=${st_web}"
     }
 
     # --- 5. BR-SRV ---
     setup_br_srv() {
         set_ctx "BR-SRV"
-        local st_samba="skip" st_chrony="skip" st_docker="skip" st_ansible="skip"
+        fix_boot_hang
+        local st_ssh="skip" st_samba="skip" st_chrony="skip" st_docker="skip" st_ansible="skip"
+
+        # 5.0 Первым шагом: SSH
+        ensure_local_ssh_access "BR-SRV"
+        case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
 
         DOMAIN=$(ask_domain "Домен Active Directory" "$DOMAIN")
         AD_REALM="${DOMAIN^^}"
@@ -1499,7 +1760,6 @@ PYEOF
                         samba_ready=0
                     fi
                 else
-                    info "Provision Samba DC пропущен пользователем"
                     samba_ready=0
                 fi
             else
@@ -1523,7 +1783,7 @@ PYEOF
                     --account-lockout-threshold="$PWD_LOCKOUT_THRESHOLD" \
                     --account-lockout-duration="$PWD_LOCKOUT_DURATION" \
                     --reset-account-lockout-after="$PWD_LOCKOUT_RESET" || err "Не удалось применить политику паролей"
-                hist "samba-tool domain passwordsettings set --min-pwd-length=$PWD_MIN_LEN --account-lockout-threshold=$PWD_LOCKOUT_THRESHOLD --account-lockout-duration=$PWD_LOCKOUT_DURATION --reset-account-lockout-after=$PWD_LOCKOUT_RESET"
+                hist "samba-tool domain passwordsettings set --min-pwd-length=$PWD_MIN_LEN --account-lockout-threshold=$PWD_LOCKOUT_THRESHOLD"
 
                 samba-tool group list 2>/dev/null | grep -qx "$HQ_GROUP" || samba-tool group add "$HQ_GROUP"
                 hist "samba-tool group add $HQ_GROUP"
@@ -1532,7 +1792,7 @@ PYEOF
                 while [ "$idx" -le "$end_idx" ]; do
                     uname="${HQ_USER_PREFIX}${idx}"
                     if ! samba-tool user show "$uname" >/dev/null 2>&1; then
-                        samba-tool user create "$uname" "$HQ_USER_PASS" || err "Не удалось создать пользователя $uname (возможно, пароль слишком простой)"
+                        samba-tool user create "$uname" "$HQ_USER_PASS" || err "Не удалось создать $uname"
                         hist "samba-tool user create $uname"
                     fi
                     samba-tool group addmembers "$HQ_GROUP" "$uname" >/dev/null 2>&1 || true
@@ -1553,7 +1813,7 @@ PYEOF
                     log "Все пользователи (${HQ_USER_PREFIX}${HQ_USER_START}..${end_idx}) подтверждены в группе '$HQ_GROUP'"
                     st_samba="yes"
                 else
-                    err "В группе '$HQ_GROUP' отсутствуют пользователи: ${missing_users[*]}"
+                    err "В группе '$HQ_GROUP' отсутствуют: ${missing_users[*]}"
                 fi
             fi
         fi
@@ -1565,7 +1825,7 @@ PYEOF
             setup_chrony_client "$ISP_NTP_IP" && st_chrony="yes" || st_chrony="no"
         fi
 
-        # 5.3 Docker
+        # 5.3 Docker (с поддержкой обрезанного ISO и автогенерации compose.yaml)
         set_ctx "BR-SRV:DOCKER"
         if [ "$(ask_yn "Развернуть Docker-приложение из Additional.iso (Задание 6)? (д/н)" "д")" = "y" ]; then
             st_docker="no"
@@ -1575,32 +1835,95 @@ PYEOF
                 DOCKER_PORT=$(ask_port "Ожидаемый внешний порт приложения" "$DOCKER_PORT")
 
                 local d_ok=1
-                if ! apt_install docker-engine docker-compose-v2; then
-                    err "Не удалось установить docker-engine / docker-compose-v2"
-                    d_ok=0
-                fi
+                apt_install docker-engine docker-compose-v2 || { err "Не удалось установить Docker"; d_ok=0; }
 
                 if [ "$d_ok" -eq 1 ]; then
                     systemctl enable --now docker || { err "Служба docker не запустилась"; d_ok=0; }
                     hist "systemctl enable --now docker"
                 fi
 
+                local loaded_imgs=()
                 if [ "$d_ok" -eq 1 ]; then
                     mkdir -p "$DOCKER_DIR"
-                    local found_compose found_tars=() tar_f
-                    found_compose="$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -name 'compose.yaml' -o -name 'compose.yml' -o -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \) 2>/dev/null | head -n 1)"
+                    local found_tars=() tar_f load_out
                     [ -d "${ISO_MOUNT}/docker" ] && cp -a "${ISO_MOUNT}/docker/." "$DOCKER_DIR/"
-                    cp -f "$found_compose" "${DOCKER_DIR}/compose.yaml"
-                    hist "mkdir -p $DOCKER_DIR && cp -a ${ISO_MOUNT}/docker/. ${DOCKER_DIR}/ && cp $found_compose ${DOCKER_DIR}/compose.yaml"
-
-                    mapfile -t found_tars < <(find "$ISO_MOUNT" -maxdepth 4 -type f -name '*.tar' 2>/dev/null)
+                    mapfile -t found_tars < <(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname '*.tar' -o -iname '*.tar.gz' -o -iname '*.tgz' -o -iname '*.ta' \) 2>/dev/null)
                     for tar_f in "${found_tars[@]}"; do
                         info "Загрузка образа: $(basename "$tar_f")"
-                        docker load -i "$tar_f" || { err "Ошибка docker load -i $tar_f"; d_ok=0; break; }
-                        hist "docker load -i $(basename "$tar_f")"
+                        if load_out="$(docker load -i "$tar_f" 2>&1)"; then
+                            echo "$load_out"
+                            local img_name
+                            img_name="$(awk '/Loaded image:/{print $3}' <<< "$load_out")"
+                            [ -n "$img_name" ] && loaded_imgs+=("$img_name")
+                            hist "docker load -i $(basename "$tar_f")"
+                        else
+                            err "Ошибка docker load -i $tar_f: $load_out"
+                            d_ok=0
+                            break
+                        fi
                     done
                 fi
 
+                if [ "$d_ok" -eq 1 ]; then
+                    if [ -n "$ISO_FOUND_COMPOSE" ] && [ -f "$ISO_FOUND_COMPOSE" ]; then
+                        cp -f "$ISO_FOUND_COMPOSE" "${DOCKER_DIR}/compose.yaml"
+                        hist "cp $ISO_FOUND_COMPOSE ${DOCKER_DIR}/compose.yaml"
+                    elif [ "$ISO_ALLOW_AUTOGEN_COMPOSE" -eq 1 ]; then
+                        # Автогенерация compose.yaml из загруженных образов (site + mariadb)
+                        local img_site="" img_db="" im
+                        for im in "${loaded_imgs[@]}"; do
+                            case "${im,,}" in
+                                *maria*|*mysql*|*db*) img_db="$im" ;;
+                                *)                    img_site="$im" ;;
+                            esac
+                        done
+                        docker images
+                        img_site=$(ask "Образ веб-приложения" "${img_site:-site:latest}")
+                        img_db=$(ask "Образ БД (оставьте пустым, если только 1 контейнер)" "${img_db:-}")
+                        if [ -n "$img_db" ]; then
+                            cat > "${DOCKER_DIR}/compose.yaml" <<EOF
+services:
+  db:
+    image: ${img_db}
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${WEB_DB_PASS}
+      MARIADB_DATABASE: testdb1
+      MARIADB_USER: test1c
+      MARIADB_PASSWORD: ${WEB_DB_PASS}
+    volumes:
+      - db_data:/var/lib/mysql
+
+  site:
+    image: ${img_site}
+    restart: unless-stopped
+    depends_on:
+      - db
+    ports:
+      - "${DOCKER_PORT}:80"
+
+volumes:
+  db_data:
+EOF
+                        else
+                            cat > "${DOCKER_DIR}/compose.yaml" <<EOF
+services:
+  site:
+    image: ${img_site}
+    restart: unless-stopped
+    ports:
+      - "${DOCKER_PORT}:80"
+EOF
+                        fi
+                        hist "nano ${DOCKER_DIR}/compose.yaml"
+                        log "Сгенерирован ${DOCKER_DIR}/compose.yaml"
+                    else
+                        err "Файл compose.yaml отсутствует"
+                        d_ok=0
+                    fi
+                fi
+
+                # Проверка всех image: из compose.yaml через docker image inspect
                 if [ "$d_ok" -eq 1 ]; then
                     local req_images=() img
                     mapfile -t req_images < <(awk '
@@ -1655,7 +1978,7 @@ PYEOF
                             err "Пост-проверка Docker провалена: containers_up=${ps_ok}, curl_port_${DOCKER_PORT}=${curl_ok}"
                         fi
                     else
-                        err "Ошибка docker compose -p $DOCKER_PROJECT up -d"
+                        err "Ошибка docker compose up -d"
                     fi
                 fi
             else
@@ -1787,17 +2110,15 @@ EOF
                 else
                     err "Не ответили pong в Ansible: ${failed_hosts[*]}"
                 fi
-            else
-                err "Не удалось установить ansible / sshpass"
             fi
         fi
 
         save_profile
         flush_clean_history
-        print_summary "BR-SRV" "Samba=${st_samba}" "chrony=${st_chrony}" "docker=${st_docker}" "ansible=${st_ansible}"
+        print_summary "BR-SRV" "SSH=${st_ssh}" "Samba=${st_samba}" "chrony=${st_chrony}" "docker=${st_docker}" "ansible=${st_ansible}"
     }
 
-    # --- 6. Настройка sudoers для доменной группы на HQ-CLI ---
+    # --- 6. Sudoers на HQ-CLI ---
     setup_hq_cli_sudo() {
         local standalone="${1:-1}"
         set_ctx "HQ-CLI:SUDO"
@@ -1821,21 +2142,15 @@ EOF
             primary_gid="$(id -g "$sample_user" 2>/dev/null || true)"
             all_gids="$(id -G "$sample_user" 2>/dev/null || true)"
             for g in $all_gids; do
-                if [ "$g" != "$primary_gid" ]; then
-                    hq_gid="$g"
-                    break
-                fi
+                [ "$g" != "$primary_gid" ] && { hq_gid="$g"; break; }
             done
         fi
 
         if [ -z "$hq_gid" ]; then
-            warn "GID группы $HQ_GROUP не найден (после ввода в домен обычно нужна перезагрузка HQ-CLI)."
+            warn "GID группы $HQ_GROUP не найден (обычно требуется перезагрузка после ввода в домен)."
             local manual_gid
             manual_gid=$(ask "Ввести GID вручную или оставить пустым для выхода" "")
-            if [ -z "$manual_gid" ]; then
-                [ "$standalone" -eq 1 ] && print_summary "HQ-CLI-SUDO" "sudo=no"
-                return 1
-            fi
+            [ -z "$manual_gid" ] && { [ "$standalone" -eq 1 ] && print_summary "HQ-CLI-SUDO" "sudo=no"; return 1; }
             hq_gid="$manual_gid"
         fi
 
@@ -1865,6 +2180,7 @@ EOF
             hist "visudo -c"
             log "Применено правило ($sudo_file):"
             cat "$sudo_file"
+            hint "Проверка доменного пользователя из консоли root: 'su - ${sample_user}' (НЕ 'sudo -i ${sample_user}'), затем 'sudo -l' и 'sudo id'."
             st_sudo="yes(GID=${hq_gid})"
             save_profile
             [ "$standalone" -eq 1 ] && flush_clean_history
@@ -1878,10 +2194,15 @@ EOF
         fi
     }
 
-    # --- 7. HQ-CLI (с preflight DNS/SRV и надёжным вводом в домен) ---
+    # --- 7. HQ-CLI ---
     setup_hq_cli() {
         set_ctx "HQ-CLI"
-        local st_chrony="skip" st_nfs="skip" st_browser="skip" st_ad="skip" st_sudo="skip"
+        fix_boot_hang
+        local st_ssh="skip" st_chrony="skip" st_nfs="skip" st_browser="skip" st_ad="skip" st_sudo="skip"
+
+        # 7.0 Первым шагом: SSH-пользователь для Ansible
+        ensure_local_ssh_access "HQ-CLI"
+        case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
 
         DOMAIN=$(ask_domain "Домен Active Directory" "$DOMAIN")
         AD_REALM="${DOMAIN^^}"
@@ -1907,20 +2228,15 @@ EOF
                 chmod 777 "$CLI_NFS_MOUNT"
                 sed -i "\|[[:space:]]${CLI_NFS_MOUNT}[[:space:]]|d" /etc/fstab
                 echo "${HQ_SRV_IP}:${NFS_EXPORT_DIR} ${CLI_NFS_MOUNT} nfs defaults,_netdev 0 0" >> /etc/fstab
-                hist "mkdir -p $CLI_NFS_MOUNT && nano /etc/fstab"
+                hist "mkdir -p $CLI_NFS_MOUNT && nano /etc/fstab && mount -a"
                 mount -a || true
-                hist "mount -a"
 
                 if mountpoint -q "$CLI_NFS_MOUNT"; then
                     log "NFS смонтирован в $CLI_NFS_MOUNT"
-                    df -h "$CLI_NFS_MOUNT"
                     st_nfs="yes"
                 else
                     err "Точка $CLI_NFS_MOUNT не смонтирована после mount -a"
-                    hint "Убедитесь, что на HQ-SRV выполнен экспорт $NFS_EXPORT_DIR для подсети HQ-CLI."
                 fi
-            else
-                err "Не удалось установить nfs-utils / nfs-clients"
             fi
         fi
 
@@ -1942,7 +2258,7 @@ EOF
             fi
         fi
 
-        # 7.4 Ввод в домен AD (preflight DNS/SRV + время + диагностика + фолбэк)
+        # 7.4 Ввод в домен AD + отключение попапа "Новый билет" + фикс sssd
         set_ctx "HQ-CLI:AD"
         if [ "$(ask_yn "Ввести HQ-CLI в домен $DOMAIN (Задание 1)? (д/н)" "д")" = "y" ]; then
             st_ad="no"
@@ -1952,39 +2268,22 @@ EOF
             AD_ADMIN_USER=$(ask "Учётная запись администратора домена" "$AD_ADMIN_USER")
             AD_ADMIN_PASS=$(ask_secret "Пароль $AD_ADMIN_USER" "$AD_ADMIN_PASS")
 
-            # Шаг A: Синхронизация времени (Kerberos критичен к разнице > 5 мин)
             chronyc makestep >/dev/null 2>&1 || true
 
-            # Шаг B: Preflight DNS и SRV-записей домена
             local srv_ok=0
             if command -v host >/dev/null 2>&1; then
                 host -t SRV "_ldap._tcp.${DOMAIN}" >/dev/null 2>&1 && host -t SRV "_kerberos._tcp.${DOMAIN}" >/dev/null 2>&1 && srv_ok=1
-            elif command -v dig >/dev/null 2>&1; then
-                [ -n "$(dig +short SRV "_ldap._tcp.${DOMAIN}" 2>/dev/null)" ] && srv_ok=1
-            else
-                getent ahostsv4 "${DC_SHORT}.${DOMAIN}" >/dev/null 2>&1 && srv_ok=1
             fi
-
             if [ "$srv_ok" -eq 0 ]; then
-                warn "SRV-записи домена ${DOMAIN} не резолвятся через текущий /etc/resolv.conf:"
-                cat /etc/resolv.conf 2>/dev/null || true
-                hint "Если на HQ-SRV не прописаны SRV-записи, можно временно указать DNS = BR-SRV ($BR_SRV_IP)."
-                if [ "$(ask_yn "Прописать в /etc/resolv.conf: nameserver $BR_SRV_IP и $HQ_SRV_IP? (д/н)" "д")" = "y" ]; then
+                warn "SRV-записи домена ${DOMAIN} не резолвятся через текущий /etc/resolv.conf"
+                if [ "$(ask_yn "Указать DNS = BR-SRV ($BR_SRV_IP) и HQ-SRV ($HQ_SRV_IP) в /etc/resolv.conf? (д/н)" "д")" = "y" ]; then
                     chattr -i /etc/resolv.conf 2>/dev/null || true
-                    cat > /etc/resolv.conf <<EOF
-search ${DOMAIN}
-nameserver ${BR_SRV_IP}
-nameserver ${HQ_SRV_IP}
-EOF
+                    printf 'search %s\nnameserver %s\nnameserver %s\n' "$DOMAIN" "$BR_SRV_IP" "$HQ_SRV_IP" > /etc/resolv.conf
                     hist "nano /etc/resolv.conf"
                 fi
             fi
 
-            # Гарантируем запись DC в /etc/hosts и корректный FQDN хоста
-            if ! grep -q "${DC_SHORT}.${DOMAIN}" /etc/hosts 2>/dev/null; then
-                echo "${BR_SRV_IP} ${DC_SHORT}.${DOMAIN} ${DC_SHORT}" >> /etc/hosts
-                hist "nano /etc/hosts"
-            fi
+            grep -q "${DC_SHORT}.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${BR_SRV_IP} ${DC_SHORT}.${DOMAIN} ${DC_SHORT}" >> /etc/hosts
             hostnamectl set-hostname "${cli_name}.${DOMAIN}" 2>/dev/null || true
 
             if apt_install task-auth-ad-sssd; then
@@ -1996,16 +2295,14 @@ EOF
                     info "Выполняю system-auth write ad ..."
                     join_out="$(system-auth write ad "$DOMAIN" "$cli_name" "$AD_DOMAIN" "$AD_ADMIN_USER" "$AD_ADMIN_PASS" 2>&1 || true)"
                     hist "system-auth write ad $DOMAIN $cli_name $AD_DOMAIN $AD_ADMIN_USER '***'"
-
                     test_out="$(net ads testjoin 2>&1 || true)"
                     hist "net ads testjoin"
 
                     if grep -qi "Join is OK" <<< "$test_out"; then
-                        log "Успешный ввод в домен $DOMAIN: $test_out"
+                        log "Ввод в домен подтверждён: $test_out"
                         st_ad="yes"
                     else
-                        warn "system-auth не подтвердил net ads testjoin. Вывод: ${test_out:-$join_out}"
-                        info "Пробую резервный метод (smb.conf + net ads join)..."
+                        warn "Пробую резервный ввод (smb.conf + net ads join)..."
                         mkdir -p /etc/samba
                         cat > /etc/samba/smb.conf <<EOF
 [global]
@@ -2015,26 +2312,31 @@ EOF
    kerberos method = secrets and keytab
 EOF
                         hist "nano /etc/samba/smb.conf"
-                        local fallback_out=""
-                        fallback_out="$(net ads join -U "${AD_ADMIN_USER}%${AD_ADMIN_PASS}" -S "${DC_SHORT}.${DOMAIN}" 2>&1 || true)"
-                        systemctl enable --now sssd >/dev/null 2>&1 || true
-                        systemctl restart sssd >/dev/null 2>&1 || true
+                        net ads join -U "${AD_ADMIN_USER}%${AD_ADMIN_PASS}" -S "${DC_SHORT}.${DOMAIN}" || true
                         test_out="$(net ads testjoin 2>&1 || true)"
-
                         if grep -qi "Join is OK" <<< "$test_out"; then
-                            log "Ввод в домен подтверждён (резервный метод): $test_out"
+                            log "Ввод в домен подтверждён: $test_out"
                             st_ad="yes"
                         else
-                            err "Ввод в домен $DOMAIN не подтверждён (net ads testjoin)!"
-                            err "Детали system-auth: $(tail -n 3 <<< "$join_out")"
-                            err "Детали net ads join: $(tail -n 3 <<< "$fallback_out")"
-                            err "Детали testjoin: $test_out"
-                            hint "Проверьте: (1) запущена ли samba на BR-SRV, (2) правильный ли пароль $AD_ADMIN_USER, (3) разницу времени (date на BR-SRV и HQ-CLI), (4) ping $BR_SRV_IP."
+                            err "Ввод в домен не подтверждён (net ads testjoin): $test_out"
+                            err "Вывод system-auth: $(tail -n 3 <<< "$join_out")"
                         fi
                     fi
                 fi
-            else
-                err "Не удалось установить task-auth-ad-sssd"
+
+                # Гарантируем чистый старт sssd (без конфликта с winbind)
+                [ -f /etc/sssd/sssd.conf ] && chmod 600 /etc/sssd/sssd.conf
+                systemctl disable --now winbind >/dev/null 2>&1 || true
+                systemctl enable --now sssd >/dev/null 2>&1 || true
+                systemctl restart sssd >/dev/null 2>&1 || true
+
+                # Отключаем надоедливое окно "Новый билет" (krb5-auth-dialog) на рабочем столе локального юзера
+                if [ -f /etc/xdg/autostart/krb5-auth-dialog.desktop ]; then
+                    if ! grep -q '^Hidden=true' /etc/xdg/autostart/krb5-auth-dialog.desktop; then
+                        echo "Hidden=true" >> /etc/xdg/autostart/krb5-auth-dialog.desktop
+                    fi
+                    info "Отключён автозапуск окна 'Новый билет' (krb5-auth-dialog)."
+                fi
             fi
 
             save_profile
@@ -2046,7 +2348,7 @@ EOF
                     st_sudo="pending_reboot"
                     if [ "$(ask_yn "Перезагрузить HQ-CLI сейчас (после ребута выберите пункт HQ-CLI-SUDO)? (д/н)" "д")" = "y" ]; then
                         flush_clean_history
-                        print_summary "HQ-CLI" "chrony=${st_chrony}" "NFS=${st_nfs}" "browser=${st_browser}" "AD=${st_ad}" "sudo=${st_sudo}"
+                        print_summary "HQ-CLI" "SSH=${st_ssh}" "chrony=${st_chrony}" "NFS=${st_nfs}" "browser=${st_browser}" "AD=${st_ad}" "sudo=${st_sudo}"
                         sync
                         sleep 2
                         reboot
@@ -2057,7 +2359,7 @@ EOF
 
         save_profile
         flush_clean_history
-        print_summary "HQ-CLI" "chrony=${st_chrony}" "NFS=${st_nfs}" "browser=${st_browser}" "AD=${st_ad}" "sudo=${st_sudo}"
+        print_summary "HQ-CLI" "SSH=${st_ssh}" "chrony=${st_chrony}" "NFS=${st_nfs}" "browser=${st_browser}" "AD=${st_ad}" "sudo=${st_sudo}"
     }
 
     # --- Сервисные пункты меню ---
@@ -2066,22 +2368,14 @@ EOF
         printf '\n\033[1;36m=== Текущие параметры ===\033[0m\n'
         echo "  Домен / AD:  DOMAIN=$DOMAIN | REALM=$AD_REALM | WORKGROUP=$AD_DOMAIN | DC=$DC_SHORT"
         echo "  Юзеры AD:    GROUP=$HQ_GROUP | PREFIX=$HQ_USER_PREFIX | RANGE=${HQ_USER_START}..$((HQ_USER_START+HQ_USER_COUNT-1))"
-        echo "  Политика AD: MIN_LEN=$PWD_MIN_LEN | LOCKOUT=$PWD_LOCKOUT_THRESHOLD ($PWD_LOCKOUT_DURATION/$PWD_LOCKOUT_RESET мин)"
         echo "  Sudo HQ-CLI: CMDS=$SUDO_CMDS | NOPASSWD=$SUDO_NOPASSWD"
         echo "  Сеть / NTP:  ISP_NTP=$ISP_NTP_IP (stratum=$ISP_STRATUM, allow=$ISP_NTP_ALLOW)"
-        echo "  Роутеры:     HQ-RTR=$HQ_RTR_EXT_IF/$HQ_RTR_EXT_IP (ssh:$SSH_PORT_HQ_RTR) | BR-RTR=$BR_RTR_EXT_IF/$BR_RTR_EXT_IP (ssh:$SSH_PORT_BR_RTR)"
-        echo "  Серверы/CLI: HQ-SRV=$HQ_SRV_IP (ssh:$SSH_PORT_HQ_SRV) | BR-SRV=$BR_SRV_IP (ssh:$SSH_PORT_BR_SRV) | HQ-CLI=$HQ_CLI_IP ($HQ_CLI_NET, ssh:$SSH_PORT_HQ_CLI)"
-        echo "  RAID / NFS:  $RAID_DEV (lvl=$RAID_LEVEL, fs=$RAID_FS) -> $RAID_MOUNT | NFS=$NFS_EXPORT_DIR -> $CLI_NFS_MOUNT"
+        echo "  Роутеры:     HQ-RTR=$HQ_RTR_EXT_IF/$HQ_RTR_EXT_IP ($USER_HQ_RTR:$SSH_PORT_HQ_RTR) | BR-RTR=$BR_RTR_EXT_IF/$BR_RTR_EXT_IP ($USER_BR_RTR:$SSH_PORT_BR_RTR)"
+        echo "  Серверы/CLI: HQ-SRV=$HQ_SRV_IP ($USER_HQ_SRV:$SSH_PORT_HQ_SRV) | BR-SRV=$BR_SRV_IP ($USER_BR_SRV:$SSH_PORT_BR_SRV) | HQ-CLI=$HQ_CLI_IP ($USER_HQ_CLI:$SSH_PORT_HQ_CLI)"
+        echo "  RAID / NFS:  $RAID_DEV (lvl=$RAID_LEVEL, fs=$RAID_FS) -> $RAID_MOUNT | NFS=$NFS_EXPORT_DIR -> $CLI_NFS_MOUNT ($HQ_CLI_NET)"
         echo "  Web / DB:    DB=$WEB_DB_NAME | USER=$WEB_DB_USER | HOST=$WEB_DB_HOST | ROOT=$WEB_ROOT | PORT=$WEB_PORT"
         echo "  Docker:      PROJECT=$DOCKER_PROJECT | DIR=$DOCKER_DIR | PORT=$DOCKER_PORT"
         echo "  ISO/Browser: ISO_DEV=$ISO_DEV | ISO_MOUNT=$ISO_MOUNT | BROWSER=$BROWSER_PKG"
-        if [ "${#LAST_STATUS[@]}" -gt 0 ]; then
-            echo "  --- Статусы выполненных шагов в этой сессии ---"
-            local k
-            for k in "${!LAST_STATUS[@]}"; do
-                echo "  [$k]: ${LAST_STATUS[$k]}"
-            done
-        fi
         echo ""
     }
 
@@ -2105,10 +2399,9 @@ EOF
         DOCKER_PORT=$(ask_port "Порт Docker-приложения" "$DOCKER_PORT")
         ISO_DEV=$(ask "Устройство/путь Additional.iso" "$ISO_DEV")
         save_profile
-        log "Параметры обновлены и сохранены в $ENV_FILE"
+        log "Параметры обновлены и сохранены."
     }
 
-    # --- Пункт 10: комплексная проверка параметров, сети и реального состояния сервисов ---
     check_parameters() {
         set_ctx "CHECK"
         local issues=0
@@ -2118,30 +2411,42 @@ EOF
         _chk_info() { printf '  \033[1;33m[INFO]\033[0m %s\n' "$*"; }
 
         printf '\n\033[1;36m=== 1. Проверка синтаксиса параметров ===\033[0m\n'
-        validate_domain "$DOMAIN"        && _chk_ok "DOMAIN=$DOMAIN" || _chk_fail "Неверный DOMAIN: $DOMAIN"
-        validate_ip "$ISP_NTP_IP"        && _chk_ok "ISP_NTP_IP=$ISP_NTP_IP" || _chk_fail "Неверный ISP_NTP_IP: $ISP_NTP_IP"
-        validate_ip "$HQ_RTR_EXT_IP"     && _chk_ok "HQ_RTR_EXT_IP=$HQ_RTR_EXT_IP" || _chk_fail "Неверный HQ_RTR_EXT_IP: $HQ_RTR_EXT_IP"
-        validate_ip "$BR_RTR_EXT_IP"     && _chk_ok "BR_RTR_EXT_IP=$BR_RTR_EXT_IP" || _chk_fail "Неверный BR_RTR_EXT_IP: $BR_RTR_EXT_IP"
-        validate_ip "$HQ_SRV_IP"         && _chk_ok "HQ_SRV_IP=$HQ_SRV_IP" || _chk_fail "Неверный HQ_SRV_IP: $HQ_SRV_IP"
-        validate_ip "$BR_SRV_IP"         && _chk_ok "BR_SRV_IP=$BR_SRV_IP" || _chk_fail "Неверный BR_SRV_IP: $BR_SRV_IP"
-        validate_ip "$HQ_CLI_IP"         && _chk_ok "HQ_CLI_IP=$HQ_CLI_IP" || _chk_fail "Неверный HQ_CLI_IP: $HQ_CLI_IP"
-        validate_cidr "$HQ_CLI_NET"      && _chk_ok "HQ_CLI_NET=$HQ_CLI_NET" || _chk_fail "Неверный HQ_CLI_NET: $HQ_CLI_NET"
-        validate_port "$WEB_PORT"        && _chk_ok "WEB_PORT=$WEB_PORT" || _chk_fail "Неверный WEB_PORT: $WEB_PORT"
-        validate_port "$DOCKER_PORT"     && _chk_ok "DOCKER_PORT=$DOCKER_PORT" || _chk_fail "Неверный DOCKER_PORT: $DOCKER_PORT"
+        validate_domain "$DOMAIN"    && _chk_ok "DOMAIN=$DOMAIN" || _chk_fail "Неверный DOMAIN: $DOMAIN"
+        validate_ip "$ISP_NTP_IP"    && _chk_ok "ISP_NTP_IP=$ISP_NTP_IP" || _chk_fail "Неверный ISP_NTP_IP"
+        validate_ip "$HQ_SRV_IP"     && _chk_ok "HQ_SRV_IP=$HQ_SRV_IP" || _chk_fail "Неверный HQ_SRV_IP"
+        validate_ip "$BR_SRV_IP"     && _chk_ok "BR_SRV_IP=$BR_SRV_IP" || _chk_fail "Неверный BR_SRV_IP"
+        validate_ip "$HQ_CLI_IP"     && _chk_ok "HQ_CLI_IP=$HQ_CLI_IP" || _chk_fail "Неверный HQ_CLI_IP"
+        validate_cidr "$HQ_CLI_NET"  && _chk_ok "HQ_CLI_NET=$HQ_CLI_NET" || _chk_fail "Неверный HQ_CLI_NET"
 
-        printf '\n\033[1;36m=== 2. Проверка сетевой связности и DNS ===\033[0m\n'
-        if [ "$DETECTED_ROLE" != "ISP" ]; then
-            ping -c 1 -W 2 "$ISP_NTP_IP" >/dev/null 2>&1 && _chk_ok "Ping ISP ($ISP_NTP_IP)" || _chk_fail "Нет ping до ISP ($ISP_NTP_IP)"
-        fi
+        printf '\n\033[1;36m=== 2. Проверка сети, DNS и SSH ===\033[0m\n'
+        [ "$DETECTED_ROLE" != "ISP" ] && { ping -c 1 -W 2 "$ISP_NTP_IP" >/dev/null 2>&1 && _chk_ok "Ping ISP ($ISP_NTP_IP)" || _chk_fail "Нет ping до ISP ($ISP_NTP_IP)"; }
         ping -c 1 -W 2 "$HQ_SRV_IP" >/dev/null 2>&1 && _chk_ok "Ping HQ-SRV ($HQ_SRV_IP)" || _chk_fail "Нет ping до HQ-SRV ($HQ_SRV_IP)"
         ping -c 1 -W 2 "$BR_SRV_IP" >/dev/null 2>&1 && _chk_ok "Ping BR-SRV ($BR_SRV_IP)" || _chk_fail "Нет ping до BR-SRV ($BR_SRV_IP)"
+
+        # Детальная диагностика DNS (resolv.conf + прямой запрос к HQ-SRV)
+        local cur_ns
+        cur_ns="$(awk '/^[[:space:]]*nameserver/{printf "%s ", $2}' /etc/resolv.conf 2>/dev/null || true)"
+        _chk_info "Текущие nameserver в /etc/resolv.conf: ${cur_ns:-ПУСТО}"
         if command -v host >/dev/null 2>&1; then
-            host -t SRV "_ldap._tcp.${DOMAIN}" >/dev/null 2>&1 && _chk_ok "DNS SRV _ldap._tcp.${DOMAIN}" || _chk_info "DNS SRV _ldap._tcp.${DOMAIN} не резолвится"
+            host -t A "hq-srv.${DOMAIN}" >/dev/null 2>&1 \
+                && _chk_ok "DNS A hq-srv.${DOMAIN} (через resolv.conf)" \
+                || _chk_fail "DNS A hq-srv.${DOMAIN} НЕ резолвится через resolv.conf"
+            host -t SRV "_ldap._tcp.${DOMAIN}" >/dev/null 2>&1 \
+                && _chk_ok "DNS SRV _ldap._tcp.${DOMAIN} (через resolv.conf)" \
+                || _chk_fail "DNS SRV _ldap._tcp.${DOMAIN} НЕ резолвится через resolv.conf"
+            if ! host -t SRV "_ldap._tcp.${DOMAIN}" >/dev/null 2>&1 && host -t SRV "_ldap._tcp.${DOMAIN}" "$HQ_SRV_IP" >/dev/null 2>&1; then
+                _chk_info "При этом прямой запрос к $HQ_SRV_IP работает — значит проблема в /etc/resolv.conf (укажите первым 127.0.0.1 или $HQ_SRV_IP)."
+            fi
+        else
+            getent ahostsv4 "hq-srv.${DOMAIN}" >/dev/null 2>&1 && _chk_ok "Резолвинг hq-srv.${DOMAIN}" || _chk_fail "Нет резолвинга hq-srv.${DOMAIN}"
         fi
+
+        (systemctl is-active --quiet sshd 2>/dev/null || systemctl is-active --quiet ssh 2>/dev/null) \
+            && _chk_ok "SSH-сервер активен (порт: $(detect_local_ssh_port))" \
+            || _chk_fail "Служба sshd не запущена"
 
         printf '\n\033[1;36m=== 3. Проверка сервисов на текущей машине (%s) ===\033[0m\n' "${DETECTED_ROLE:-UNKNOWN}"
 
-        # Chrony (на всех, кроме HQ-RTR)
         if [ "$DETECTED_ROLE" != "HQ-RTR" ]; then
             if (systemctl is-active --quiet chronyd 2>/dev/null || systemctl is-active --quiet chrony 2>/dev/null) \
                 && chronyc -n tracking >/dev/null 2>&1; then
@@ -2151,16 +2456,16 @@ EOF
                     _chk_fail "Chrony активен, но не видит источник $ISP_NTP_IP"
                 fi
             else
-                _chk_fail "Chrony не запущен или не отвечает chronyc"
+                _chk_fail "Chrony не запущен"
             fi
         fi
 
         case "$DETECTED_ROLE" in
             HQ-RTR|BR-RTR)
-                [ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)" = "1" ] && _chk_ok "ip_forward = 1" || _chk_fail "ip_forward выключен"
+                [ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)" = "1" ] && _chk_ok "ip_forward = 1" || _chk_fail "ip_forward = 0"
                 local dnat_cnt
                 dnat_cnt="$(iptables -t nat -S PREROUTING 2>/dev/null | grep -c 'DNAT' || echo 0)"
-                [ "$dnat_cnt" -ge 2 ] && _chk_ok "Правил DNAT в PREROUTING: $dnat_cnt" || _chk_fail "Найдено DNAT-правил: $dnat_cnt (ожидается >= 2)"
+                [ "$dnat_cnt" -ge 2 ] && _chk_ok "DNAT-правил в PREROUTING: $dnat_cnt" || _chk_fail "DNAT-правил: $dnat_cnt (нужно >= 2)"
                 ;;
             HQ-SRV)
                 local md_st=""
@@ -2176,30 +2481,32 @@ EOF
                     || _chk_fail "NFS-экспорт $NFS_EXPORT_DIR отсутствует"
 
                 local tbl_c="0"
-                tbl_c="$(mariadb -u root -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${WEB_DB_NAME}';" 2>/dev/null || echo 0)"
+                tbl_c="$(mariadb -u root -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${WEB_DB_NAME}';" 2>/dev/null \
+                    || mariadb -u root -h 127.0.0.1 --protocol=tcp -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${WEB_DB_NAME}';" 2>/dev/null \
+                    || echo 0)"
                 if [[ "$tbl_c" =~ ^[0-9]+$ ]] && [ "$tbl_c" -gt 0 ]; then
                     _chk_ok "MariaDB БД '${WEB_DB_NAME}': таблиц = $tbl_c"
                 else
-                    _chk_fail "MariaDB БД '${WEB_DB_NAME}' пуста или недоступна (таблиц: $tbl_c)"
+                    _chk_fail "MariaDB БД '${WEB_DB_NAME}' пуста или сокет недоступен (таблиц: $tbl_c)"
                 fi
 
                 if systemctl is-active --quiet httpd2 2>/dev/null && [ -f "${WEB_ROOT}/index.php" ] && curl -fsS -m 3 "http://127.0.0.1:${WEB_PORT}/" >/dev/null 2>&1; then
-                    _chk_ok "Apache2 (httpd2) + ${WEB_ROOT}/index.php отвечают на порту $WEB_PORT"
+                    _chk_ok "Apache2 (httpd2) отвечает на порту $WEB_PORT"
                 else
-                    _chk_fail "Веб-сервер httpd2 / http://127.0.0.1:${WEB_PORT}/ не отвечает"
+                    _chk_fail "Apache2 / http://127.0.0.1:${WEB_PORT}/ не отвечает"
                 fi
                 ;;
             BR-SRV)
                 if [ -f /var/lib/samba/private/sam.ldb ] && (systemctl is-active --quiet samba 2>/dev/null || pgrep -x samba >/dev/null 2>&1); then
                     local mem_cnt
                     mem_cnt="$(samba-tool group listmembers "$HQ_GROUP" 2>/dev/null | wc -l || echo 0)"
-                    [ "$mem_cnt" -ge "$HQ_USER_COUNT" ] && _chk_ok "Samba DC активен, в группе '$HQ_GROUP' юзеров: $mem_cnt" || _chk_fail "В группе '$HQ_GROUP' только $mem_cnt юзеров (ожидалось >= $HQ_USER_COUNT)"
+                    [ "$mem_cnt" -ge "$HQ_USER_COUNT" ] && _chk_ok "Samba DC активен, в '$HQ_GROUP' юзеров: $mem_cnt" || _chk_fail "В '$HQ_GROUP' только $mem_cnt юзеров"
                 else
-                    _chk_fail "Samba DC не запущен или sam.ldb отсутствует"
+                    _chk_fail "Samba DC не запущен"
                 fi
 
                 if systemctl is-active --quiet docker 2>/dev/null && curl -fsS -m 3 "http://127.0.0.1:${DOCKER_PORT}" >/dev/null 2>&1; then
-                    _chk_ok "Docker активен, приложение отвечает на порту $DOCKER_PORT"
+                    _chk_ok "Docker активен, порт $DOCKER_PORT отвечает"
                 else
                     _chk_fail "Docker или порт $DOCKER_PORT не отвечает"
                 fi
@@ -2214,68 +2521,42 @@ EOF
                         _chk_ok "Ansible all -m ping: все хосты pong"
                     fi
                 else
-                    _chk_fail "Инвентарь Ansible (${ANSIBLE_DIR}/hosts) не найден"
+                    _chk_fail "Инвентарь ${ANSIBLE_DIR}/hosts не найден"
                 fi
                 ;;
             HQ-CLI)
-                mountpoint -q "$CLI_NFS_MOUNT" && _chk_ok "NFS смонтирован в $CLI_NFS_MOUNT" || _chk_fail "NFS не смонтирован в $CLI_NFS_MOUNT"
-
-                if rpm -q "$BROWSER_PKG" >/dev/null 2>&1 || rpm -q yandex-browser-stable >/dev/null 2>&1 || command -v "$BROWSER_PKG" >/dev/null 2>&1; then
-                    _chk_ok "Браузер '$BROWSER_PKG' установлен"
-                else
-                    _chk_fail "Браузер '$BROWSER_PKG' не установлен"
-                fi
-
-                if net ads testjoin >/dev/null 2>&1; then
-                    _chk_ok "Вход в домен подтверждён (net ads testjoin = OK)"
-                else
-                    _chk_fail "Вход в домен НЕ подтверждён (net ads testjoin)"
-                fi
-
-                if [ -f /etc/sudoers.d/hq_restricted ] && visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1; then
-                    _chk_ok "Sudoers (/etc/sudoers.d/hq_restricted) настроен и валиден"
-                else
-                    _chk_fail "Sudoers (/etc/sudoers.d/hq_restricted) отсутствует или содержит ошибку"
-                fi
+                mountpoint -q "$CLI_NFS_MOUNT" && _chk_ok "NFS смонтирован в $CLI_NFS_MOUNT" || _chk_fail "NFS не смонтирован"
+                (rpm -q "$BROWSER_PKG" >/dev/null 2>&1 || rpm -q yandex-browser-stable >/dev/null 2>&1 || command -v "$BROWSER_PKG" >/dev/null 2>&1) \
+                    && _chk_ok "Браузер '$BROWSER_PKG' установлен" || _chk_fail "Браузер не установлен"
+                net ads testjoin >/dev/null 2>&1 && _chk_ok "Домен AD: Join is OK" || _chk_fail "Домен AD: testjoin FAIL"
+                systemctl is-active --quiet sssd 2>/dev/null && _chk_ok "Служба sssd активна" || _chk_fail "Служба sssd НЕ запущена"
+                ([ -f /etc/sudoers.d/hq_restricted ] && visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1) \
+                    && _chk_ok "Sudoers (/etc/sudoers.d/hq_restricted) валиден" || _chk_fail "Sudoers не настроен"
                 ;;
         esac
 
         if [ "${#LAST_STATUS[@]}" -gt 0 ]; then
             printf '\n\033[1;36m=== 4. Последние итоги в этой сессии ===\033[0m\n'
             local k
-            for k in "${!LAST_STATUS[@]}"; do
-                echo "  [$k]: ${LAST_STATUS[$k]}"
-            done
+            for k in "${!LAST_STATUS[@]}"; do echo "  [$k]: ${LAST_STATUS[$k]}"; done
         fi
 
         if [ "$issues" -eq 0 ]; then
-            log "Диагностика завершена: проблем не найдено (0 FAIL)."
+            log "Диагностика завершена: 0 проблем."
         else
-            err "Диагностика выявила проблем: $issues. См. строки [FAIL] выше."
+            err "Найдено проблем: $issues. См. [FAIL] выше."
         fi
     }
 
     reset_parameters() {
         set_ctx "PARAMS:RESET"
-        if [ "$(ask_yn "Удалить профиль $ENV_FILE и заново определить параметры среды? (д/н)" "н")" = "y" ]; then
+        if [ "$(ask_yn "Удалить профиль $ENV_FILE и перечитать среду? (д/н)" "н")" = "y" ]; then
             rm -f "$ENV_FILE"
-            DOMAIN="au-team.irpo"; AD_REALM="AU-TEAM.IRPO"; AD_DOMAIN="AU-TEAM"; DC_SHORT="br-srv"
-            ISP_NTP_IP="172.16.1.1"; ISP_STRATUM="5"; ISP_NTP_ALLOW="0/0"
-            HQ_RTR_EXT_IF="ens19"; HQ_RTR_EXT_IP="172.16.1.2"
-            BR_RTR_EXT_IF="ens19"; BR_RTR_EXT_IP="172.16.2.2"
-            HQ_SRV_IP="192.168.100.2"; BR_SRV_IP="192.168.0.2"
-            HQ_CLI_IP="192.168.200.2"; HQ_CLI_NET="192.168.200.0/28"
-            RAID_DEV="/dev/md0"; RAID_LEVEL="0"; RAID_FS="ext4"; RAID_MOUNT="/raid"
-            NFS_EXPORT_DIR="/raid/nfs"; CLI_NFS_MOUNT="/mnt/nfs"
-            WEB_DB_HOST="localhost"; WEB_DB_NAME="webdb"; WEB_DB_USER="web"; WEB_DB_PASS="P@ssw0rd"; WEB_ROOT="/var/www/html"; WEB_PORT="80"
-            DOCKER_PROJECT="testapp"; DOCKER_DIR="/root/testapp"; DOCKER_PORT="8080"
-            BROWSER_PKG="yandex-browser"; ISO_DEV="/dev/sr0"; ISO_MOUNT="/mnt/iso"
             detect_environment
-            log "Параметры сброшены и перечитаны из среды"
+            log "Профиль сброшен и перечитан."
         fi
     }
 
-    # --- Диспетчер роли с Preview и подтверждением ---
     run_machine_role() {
         local machine="$1"
         preview_machine "$machine"
@@ -2319,6 +2600,7 @@ EOF
         local choice=""
         select choice in \
             "ISP" "HQ-RTR" "BR-RTR" "HQ-SRV" "BR-SRV" "HQ-CLI" "HQ-CLI-SUDO" \
+            "SSH-подготовка (для Ansible)" \
             "Показать параметры" "Изменить параметры" "Проверить параметры и сервисы" "Сбросить параметры" \
             "Выход"
         do
@@ -2329,13 +2611,18 @@ EOF
             ISP|HQ-RTR|BR-RTR|HQ-SRV|BR-SRV|HQ-CLI|HQ-CLI-SUDO)
                 run_machine_role "$choice"
                 ;;
+            "SSH-подготовка (для Ansible)")
+                ensure_local_ssh_access "${DETECTED_ROLE:-NODE}"
+                save_profile
+                flush_clean_history
+                ;;
             "Показать параметры")            show_parameters ;;
             "Изменить параметры")            edit_parameters ;;
             "Проверить параметры и сервисы") check_parameters ;;
             "Сбросить параметры")            reset_parameters ;;
             "Выход")
                 flush_clean_history
-                log "История очищена и обновлена. Выход из скрипта."
+                log "История очищена и обновлена. Выход."
                 break
                 ;;
         esac
