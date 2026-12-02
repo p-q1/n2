@@ -389,15 +389,72 @@ mod2_main() {
         fi
     }
 
-    # --- Гарантированный запуск доменной аутентификации (SSSD без конфликта сокетов + авто-фолбэк на Winbind) ---
+    # --- Переключение PAM на winbind (убирает Insufficient credentials / cannot retrieve auth info) ---
+    switch_pam_to_winbind() {
+        local pam_wb=""
+        pam_wb="$(find /lib64/security /lib/security /usr/lib64/security /usr/lib/security -maxdepth 2 -name 'pam_winbind.so' 2>/dev/null | head -n 1 || true)"
+        if [ -z "$pam_wb" ]; then
+            for pkg in samba-winbind samba-winbind-clients pam_winbind task-auth-ad-winbind; do
+                apt-get install -y "$pkg" >/dev/null 2>&1 || true
+            done
+        fi
+
+        if [ -f /etc/pam.d/system-auth-winbind ]; then
+            ln -sf system-auth-winbind /etc/pam.d/system-auth
+            hist "ln -sf system-auth-winbind /etc/pam.d/system-auth"
+        else
+            local pam_tgt
+            pam_tgt="$(readlink -f /etc/pam.d/system-auth 2>/dev/null || echo /etc/pam.d/system-auth)"
+            if [ -f "$pam_tgt" ]; then
+                command cp -f "$pam_tgt" "${pam_tgt}.bak" 2>/dev/null || true
+                if grep -q 'pam_sss\.so' "$pam_tgt"; then
+                    sed -i -E 's/pam_sss\.so/pam_winbind.so/g' "$pam_tgt"
+                fi
+                if ! grep -q 'pam_winbind\.so' "$pam_tgt"; then
+                    cat > /etc/pam.d/system-auth-winbind <<'PAMEOF'
+#%PAM-1.0
+auth        sufficient    pam_tcb.so shadow fork prefix=$2y$ count=8 nullok
+auth        sufficient    pam_winbind.so use_first_pass krb5_auth krb5_ccache_type=FILE
+auth        required      pam_deny.so
+
+account     sufficient    pam_tcb.so shadow fork
+account     sufficient    pam_winbind.so
+account     required      pam_deny.so
+
+password    sufficient    pam_winbind.so use_authtok
+password    sufficient    pam_tcb.so use_authtok shadow fork prefix=$2y$ count=8 write_to=tcb
+password    required      pam_deny.so
+
+session     required      pam_mkhomedir.so skel=/etc/skel umask=0022
+session     optional      pam_winbind.so
+session     required      pam_tcb.so
+PAMEOF
+                    ln -sf system-auth-winbind /etc/pam.d/system-auth
+                fi
+                hist "nano /etc/pam.d/system-auth"
+            fi
+        fi
+
+        # Проверяем, что pam_mkhomedir присутствует в активном system-auth
+        local cur_pam
+        cur_pam="$(readlink -f /etc/pam.d/system-auth 2>/dev/null || echo /etc/pam.d/system-auth)"
+        if [ -f "$cur_pam" ] && ! grep -q 'pam_mkhomedir\.so' "$cur_pam"; then
+            echo "session     required      pam_mkhomedir.so skel=/etc/skel umask=0022" >> "$cur_pam"
+        fi
+        command -v control >/dev/null 2>&1 && control pam_mkhomedir enabled >/dev/null 2>&1 || true
+    }
+
+    # --- Гарантированный запуск доменной аутентификации (SSSD + LDB_MODULES_PATH + полный Winbind+PAM фолбэк) ---
     ensure_ad_daemon_ready() {
         local sample_user="${1:-${HQ_USER_PREFIX}${HQ_USER_START}}"
         local prev_ctx="$LOG_CTX"
         set_ctx "${prev_ctx}:AD-AUTH"
 
+        # Быстрая проверка: и id, и реальный su должны работать!
         if (systemctl is-active --quiet sssd 2>/dev/null || systemctl is-active --quiet winbind 2>/dev/null) \
-            && id "$sample_user" >/dev/null 2>&1; then
-            log "Доменная служба активна, пользователь '${sample_user}' резолвится."
+            && id "$sample_user" >/dev/null 2>&1 \
+            && [ "$(su - "$sample_user" -c 'whoami' 2>/dev/null || true)" = "$sample_user" ]; then
+            log "Доменная аутентификация (NSS + PAM) уже работает для '${sample_user}'."
             set_ctx "$prev_ctx"; return 0
         fi
 
@@ -430,8 +487,18 @@ EOF
             hist "nano /etc/krb5.conf"
         fi
 
-        # 2. Уровень 1: чистый SSSD (ставим провайдеры, убираем конфликт sssd-*.socket)
+        # 2. Уровень 1: SSSD + фикс LDB_MODULES_PATH (убирает ошибку Module [memberof] not found)
         apt-get install -y sssd sssd-ad sssd-krb5 sssd-tools >/dev/null 2>&1 || true
+        local ldb_mod="" ldb_dir=""
+        ldb_mod="$(find /usr/lib64 /usr/lib -maxdepth 5 -name 'memberof.so' 2>/dev/null | head -n 1 || true)"
+        if [ -n "$ldb_mod" ]; then
+            ldb_dir="$(dirname "$ldb_mod")"
+            mkdir -p /etc/systemd/system/sssd.service.d
+            printf '[Service]\nEnvironment=LDB_MODULES_PATH=%s\n' "$ldb_dir" > /etc/systemd/system/sssd.service.d/ldb.conf
+            systemctl daemon-reload 2>/dev/null || true
+            info "Задан LDB_MODULES_PATH=${ldb_dir} для sssd.service"
+        fi
+
         systemctl disable --now winbind >/dev/null 2>&1 || true
         local sock
         for sock in sssd-nss.socket sssd-pam.socket sssd-pam-priv.socket sssd-pac.socket sssd-autofs.socket sssd-sudo.socket sssd-ssh.socket sssd-ifp.socket; do
@@ -472,37 +539,37 @@ cache_credentials = True
 EOF
         chmod 600 /etc/sssd/sssd.conf
         chown root:root /etc/sssd/sssd.conf 2>/dev/null || true
-        if id _sssd >/dev/null 2>&1; then
-            chown -R _sssd:_sssd /var/lib/sss /var/log/sssd 2>/dev/null || true
-        fi
+        id _sssd >/dev/null 2>&1 && chown -R _sssd:_sssd /var/lib/sss /var/log/sssd 2>/dev/null || true
         hist "nano /etc/sssd/sssd.conf"
 
         if [ -f /etc/nsswitch.conf ]; then
             sed -i -E '/^(passwd|group|shadow):/s/[[:space:]]+winbind//g' /etc/nsswitch.conf
             sed -i -E '/^(passwd|group|shadow):/{/sss/!s/$/ sss/}' /etc/nsswitch.conf
         fi
+        [ -f /etc/pam.d/system-auth-sss ] && ln -sf system-auth-sss /etc/pam.d/system-auth
         command -v control >/dev/null 2>&1 && control pam_mkhomedir enabled >/dev/null 2>&1 || true
 
         systemctl enable --now sssd >/dev/null 2>&1 || true
         systemctl restart sssd >/dev/null 2>&1 || true
-        hist "systemctl enable --now sssd && systemctl restart sssd"
 
         local w=0
         while [ "$w" -lt 8 ]; do
-            if systemctl is-active --quiet sssd 2>/dev/null && id "$sample_user" >/dev/null 2>&1; then
-                log "SSSD активен, пользователь '${sample_user}' успешно резолвится."
+            if systemctl is-active --quiet sssd 2>/dev/null \
+                && id "$sample_user" >/dev/null 2>&1 \
+                && [ "$(su - "$sample_user" -c 'whoami' 2>/dev/null || true)" = "$sample_user" ]; then
+                log "SSSD активен: id и вход 'su - ${sample_user}' работают!"
+                hist "systemctl enable --now sssd"
                 set_ctx "$prev_ctx"; return 0
             fi
             sleep 1; w=$((w + 1))
         done
 
-        # 3. Уровень 2: автоматический фолбэк на Winbind, если SSSD упал с status=3/4
-        warn "SSSD не смог поднять домен. Диагностика sssd:"
-        timeout 3 /usr/sbin/sssd -i -d 2 2>&1 | tail -n 10 || true
-        info "Переключаю HQ-CLI на гарантированный резервный механизм: Samba Winbind (RID)..."
-
+        # 3. Уровень 2: полный фолбэк на Winbind (NSS + PAM pam_winbind.so!)
+        warn "SSSD не запустился — переключаю NSS и PAM на Samba Winbind (RID)..."
         systemctl disable --now sssd >/dev/null 2>&1 || true
-        apt_install samba-winbind samba-winbind-clients >/dev/null 2>&1 || true
+        for pkg in samba-winbind samba-winbind-clients pam_winbind; do
+            apt-get install -y "$pkg" >/dev/null 2>&1 || true
+        done
 
         mkdir -p /etc/samba
         cat > /etc/samba/smb.conf <<EOF
@@ -531,10 +598,8 @@ EOF
             hist "nano /etc/nsswitch.conf"
         fi
 
-        # Подключаем pam_winbind через system-auth (если доступно), не ломая домен
-        if command -v control >/dev/null 2>&1; then
-            control pam_mkhomedir enabled >/dev/null 2>&1 || true
-        fi
+        # КРИТИЧНО: переключаем PAM с мёртвого pam_sss.so на pam_winbind.so!
+        switch_pam_to_winbind
 
         systemctl enable --now winbind >/dev/null 2>&1 || true
         systemctl restart winbind >/dev/null 2>&1 || true
@@ -542,16 +607,20 @@ EOF
 
         w=0
         while [ "$w" -lt 10 ]; do
-            if systemctl is-active --quiet winbind 2>/dev/null && id "$sample_user" >/dev/null 2>&1; then
-                log "Winbind активен! Пользователь '${sample_user}' успешно виден (id OK):"
+            if systemctl is-active --quiet winbind 2>/dev/null \
+                && id "$sample_user" >/dev/null 2>&1 \
+                && [ "$(su - "$sample_user" -c 'whoami' 2>/dev/null || true)" = "$sample_user" ]; then
+                log "Winbind + PAM активны! Пользователь '${sample_user}' успешно резолвится и логинится:"
                 id "$sample_user"
                 set_ctx "$prev_ctx"; return 0
             fi
             sleep 1; w=$((w + 1))
         done
 
-        err "Ни SSSD, ни Winbind не смогли получить '${sample_user}'. Проверьте: wbinfo -t и wbinfo -u."
-        wbinfo -t 2>&1 || true
+        err "Проверка входа 'su - ${sample_user}' не прошла. Диагностика:"
+        id "$sample_user" 2>&1 || true
+        su - "$sample_user" -c 'whoami' 2>&1 || true
+        ls -la /etc/pam.d/system-auth* 2>&1 || true
         set_ctx "$prev_ctx"
         return 1
     }
@@ -756,7 +825,7 @@ EOF
                     find "$ISO_MOUNT" -maxdepth 4 2>/dev/null | sed 's/^/  /'
                     local custom_comp; custom_comp=$(ask "Путь к compose-файлу (или Enter для автогенерации)" "")
                     if [ -n "$custom_comp" ] && [ -f "$custom_comp" ]; then ISO_FOUND_COMPOSE="$custom_comp"
-                    elif [ "$(ask_yn "Сгенерировать compose.yaml автоматически с анализом образа? (д/н)" "д")" = "y" ]; then ISO_ALLOW_AUTOGEN_COMPOSE=1
+                    elif [ "$(ask_yn "Сгенерировать compose.yaml автоматически с анализом db.py? (д/н)" "д")" = "y" ]; then ISO_ALLOW_AUTOGEN_COMPOSE=1
                     else critical_fail=1; fi
                 fi
             fi
@@ -941,8 +1010,8 @@ EOF
             BR-RTR) echo "  • SSH (${USER_BR_RTR}:22) + DNS -> ${HQ_SRV_IP} + Chrony -> ${ISP_NTP_IP} + DNAT ${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT}/${SSH_PORT_BR_SRV} -> ${BR_SRV_IP}" ;;
             HQ-SRV) echo "  • SSH (${USER_HQ_SRV}:${SSH_PORT_HQ_SRV}) + DNS SRV + RAID ${RAID_DEV} (${RAID_LEVEL}/${RAID_FS}->${RAID_MOUNT}) + NFS (${NFS_EXPORT_DIR}->${HQ_CLI_NET}) + Chrony + Web (${WEB_DB_NAME}/${WEB_DB_USER})" ;;
             BR-SRV) echo "  • SSH (${USER_BR_SRV}:${SSH_PORT_BR_SRV}) + Samba DC (${DOMAIN}, ${HQ_GROUP}, ${HQ_USER_PREFIX}${HQ_USER_START}..$((HQ_USER_START+HQ_USER_COUNT-1))) + Chrony + Docker (${DOCKER_PROJECT}:${DOCKER_PORT}) + Ansible (4 узла)" ;;
-            HQ-CLI) echo "  • SSH (${USER_HQ_CLI}:${SSH_PORT_HQ_CLI}) + Chrony + NFS (${CLI_NFS_MOUNT} + nfs://) + ${BROWSER_PKG} + Домен ${DOMAIN} (SSSD + авто-фолбэк Winbind) + Sudoers (${SUDO_CMDS})" ;;
-            HQ-CLI-SUDO) echo "  • Восстановление SSSD/Winbind + Sudoers для '${HQ_GROUP}' (${SUDO_CMDS}) + Памятка" ;;
+            HQ-CLI) echo "  • SSH (${USER_HQ_CLI}:${SSH_PORT_HQ_CLI}) + Chrony + NFS (${CLI_NFS_MOUNT} + nfs://) + ${BROWSER_PKG} + Домен ${DOMAIN} (SSSD/Winbind+PAM) + Sudoers (${SUDO_CMDS})" ;;
+            HQ-CLI-SUDO) echo "  • Восстановление SSSD/Winbind+PAM + Sudoers для '${HQ_GROUP}' (${SUDO_CMDS}) + Памятка" ;;
         esac
         hint "Enter принимает значение в [скобках]."; echo ""
     }
@@ -985,7 +1054,7 @@ EOF
             HQ_RTR_DNAT_WEB_PORT=$(ask_port "DNAT-порт веб-сайта на HQ-RTR" "$HQ_RTR_DNAT_WEB_PORT")
             BR_RTR_EXT_IP=$(ask_ip "Внешний IP BR-RTR (для docker.${DOMAIN})" "$BR_RTR_EXT_IP")
             BR_RTR_DNAT_DOCKER_PORT=$(ask_port "DNAT-порт Docker на BR-RTR" "$BR_RTR_DNAT_DOCKER_PORT")
-            PROXY_AUTH_ENABLED=$(ask_yn "Включить запрос логина/пароля (Basic Auth) для web.${DOMAIN} (по Заданию 3 п.3: WEB / P@ssw0rd)? (д/н)" "$PROXY_AUTH_ENABLED")
+            PROXY_AUTH_ENABLED=$(ask_yn "Включить Basic Auth (логин/пароль) для web.${DOMAIN} (по Заданию 3 п.3: WEB / P@ssw0rd)? (д/н)" "$PROXY_AUTH_ENABLED")
             if [ "$PROXY_AUTH_ENABLED" = "y" ]; then
                 PROXY_AUTH_USER=$(ask "Логин Basic Auth для web.${DOMAIN}" "$PROXY_AUTH_USER")
                 PROXY_AUTH_PASS=$(ask_secret "Пароль Basic Auth для ${PROXY_AUTH_USER}" "$PROXY_AUTH_PASS")
@@ -1055,10 +1124,10 @@ EOF
                                 log "Nginx + Basic Auth OK (без пароля=${c_noauth}, с ${PROXY_AUTH_USER}=${c_auth})"
                                 st_nginx="yes(auth=${PROXY_AUTH_USER})"
                             else
-                                err "Проверка Basic Auth не прошла: без пароля=${c_noauth}, с паролем=${c_auth} (проверьте права /etc/nginx/.htpasswd и доступность HQ-RTR)"
+                                err "Basic Auth FAIL: без пароля=${c_noauth}, с паролем=${c_auth}"
                             fi
                         else
-                            log "Nginx reverse proxy активен на порту 80 (без Basic Auth)."
+                            log "Nginx reverse proxy активен на порту 80."
                             st_nginx="yes"
                         fi
                     else
@@ -1474,7 +1543,7 @@ PYEOF
             setup_chrony_client "$ISP_NTP_IP" && st_chrony="yes" || st_chrony="no"
         fi
 
-        # 5.3 Docker
+        # 5.3 Docker (автоопределение DB_TYPE из db.py + автоповтор при Unsupported DB_TYPE + проверка без Restarting)
         set_ctx "BR-SRV:DOCKER"
         if [ "$(ask_yn "Развернуть Docker-приложение из Additional.iso (Задание 6)? (д/н)" "д")" = "y" ]; then
             st_docker="no"
@@ -1507,18 +1576,40 @@ PYEOF
                         done
                         docker images
                         img_s=$(ask "Образ веб-приложения" "${img_s:-site:latest}")
-                        local smeta iprt="80" acfg ddbt="postgresql" dp
+                        local smeta iprt="80" acfg ddbt="postgres" dp
                         smeta="$(docker image inspect "$img_s" --format 'PORTS={{json .Config.ExposedPorts}} CMD={{json .Config.Cmd}}' 2>/dev/null || true)"
                         dp="$(docker image inspect "$img_s" --format '{{range $k,$v := .Config.ExposedPorts}}{{$k}} {{end}}' 2>/dev/null | awk '{sub(/\/.*/,"",$1); print $1}' || true)"
                         [[ "$dp" =~ ^[0-9]+$ ]] && iprt="$dp" || { grep -qi 'uvicorn\|fastapi\|8000' <<< "$smeta" && iprt="8000"; }
-                        acfg="$(docker run --rm --entrypoint sh "$img_s" -c 'for p in /app/app/core/config/db.py /app/app/core/config/settings.py /app/config.py; do [ -f "$p" ] && head -n 60 "$p"; done' 2>/dev/null || true)"
+
+                        # Точно читаем db.py и ищем допустимое значение DB_TYPE в сравнениях == / in
+                        acfg="$(docker run --rm --entrypoint sh "$img_s" -c 'for p in /app/app/core/config/db.py /app/app/core/config/settings.py /app/config.py; do [ -f "$p" ] && echo "=== $p ===" && cat "$p"; done' 2>/dev/null || true)"
                         if [ -n "$acfg" ]; then
-                            grep -qi '"postgresql"\|'\''postgresql'\''' <<< "$acfg" && ddbt="postgresql" || { grep -qi '"mariadb"\|'\''mariadb'\''' <<< "$acfg" && ddbt="mariadb"; }
+                            info "Конфиг БД из $img_s:"
+                            printf '%s\n' "$acfg" | grep -nE '===|DB_TYPE|==|postgres|mariadb|mysql|8000' | head -n 20 || true
+                            local parsed_dbt=""
+                            parsed_dbt="$(python3 -c '
+import re, sys
+txt = sys.stdin.read()
+for m in re.finditer(r"DB_TYPE[^=\n]*==\s*[\x27\"]([a-zA-Z0-9_-]+)[\x27\"]", txt):
+    print(m.group(1)); break
+' <<< "$acfg" 2>/dev/null || true)"
+                            if [ -n "$parsed_dbt" ]; then
+                                ddbt="$parsed_dbt"
+                            elif grep -qi "['\"]postgres['\"]" <<< "$acfg"; then
+                                ddbt="postgres"
+                            elif grep -qi "['\"]postgresql['\"]" <<< "$acfg"; then
+                                ddbt="postgresql"
+                            elif grep -qi "['\"]mariadb['\"]" <<< "$acfg"; then
+                                ddbt="mariadb"
+                            elif grep -qi "['\"]mysql['\"]" <<< "$acfg"; then
+                                ddbt="mysql"
+                            fi
                             [ "$iprt" = "80" ] && grep -q '8000' <<< "$acfg" && iprt="8000"
                         fi
+
                         iprt=$(ask_port "Внутренний порт контейнера (для Uvicorn обычно 8000)" "$iprt")
                         local dbt dpw dbp="3306"
-                        dbt=$(ask "DB_TYPE (postgresql / mariadb / mysql)" "$ddbt")
+                        dbt=$(ask "DB_TYPE для $img_s (postgres / postgresql / mariadb / mysql)" "$ddbt")
                         if [[ "${dbt,,}" == *postgres* ]]; then
                             dbp="5432"; for im in "${limgs[@]}"; do [[ "${im,,}" == *postgres* ]] && img_d="$im"; done
                         else
@@ -1602,15 +1693,38 @@ EOF
                 if [ "$dok" -eq 1 ]; then
                     if (cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" up -d --force-recreate); then
                         hist "cd $DOCKER_DIR && docker compose -p $DOCKER_PROJECT up -d"
-                        local ws=0 cok=0 pok=0 es rs
-                        while [ "$ws" -lt 20 ]; do
+                        local ws=0 cok=0 pok=0 es rs bad_s retried_dbt=0
+                        while [ "$ws" -lt 24 ]; do
                             es="$(cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" config --services 2>/dev/null | sort)"
                             rs="$(cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" ps --status running --services 2>/dev/null | sort)"
-                            [ -n "$es" ] && [ "$es" = "$rs" ] && pok=1 || pok=0
+                            bad_s="$(cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" ps --format '{{.State}}' 2>/dev/null | grep -vi '^running$' || true)"
+                            [ -n "$es" ] && [ "$es" = "$rs" ] && [ -z "$bad_s" ] && pok=1 || pok=0
                             curl -fsS -m 3 "http://127.0.0.1:${DOCKER_PORT}" >/dev/null 2>&1 && cok=1 || cok=0
                             [ "$pok" -eq 1 ] && [ "$cok" -eq 1 ] && break
+
+                            # Автоисправление Unsupported DB_TYPE (postgres <-> postgresql или mariadb <-> mysql)
+                            if [ "$retried_dbt" -eq 0 ] && [ "$ws" -ge 6 ] && [ "$cok" -eq 0 ]; then
+                                local dlogs; dlogs="$(cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" logs --tail 25 2>&1 || true)"
+                                if grep -qi 'Unsupported DB_TYPE' <<< "$dlogs"; then
+                                    retried_dbt=1
+                                    local cur_t alt_t=""
+                                    cur_t="$(awk '/DB_TYPE:/{print $2; exit}' "${DOCKER_DIR}/compose.yaml" | tr -d "\"'")"
+                                    case "${cur_t,,}" in
+                                        postgresql) alt_t="postgres" ;;
+                                        postgres)   alt_t="postgresql" ;;
+                                        mariadb)    alt_t="mysql" ;;
+                                        mysql)      alt_t="mariadb" ;;
+                                    esac
+                                    if [ -n "$alt_t" ]; then
+                                        warn "Обнаружено 'Unsupported DB_TYPE' (${cur_t}) — автоматически меняю на DB_TYPE=${alt_t} и перезапускаю..."
+                                        sed -i -E "s/^([[:space:]]*DB_TYPE:[[:space:]]*).*/\1${alt_t}/" "${DOCKER_DIR}/compose.yaml"
+                                        (cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" up -d --force-recreate) >/dev/null 2>&1 || true
+                                    fi
+                                fi
+                            fi
                             sleep 2; ws=$((ws+2))
                         done
+
                         if [ "$pok" -eq 1 ] && [ "$cok" -eq 0 ]; then
                             local lp; lp="$(cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" logs --tail 40 2>/dev/null | grep -oE 'http://0\.0\.0\.0:[0-9]+' | tail -n 1 | awk -F':' '{print $NF}' || true)"
                             if [ -n "$lp" ] && validate_port "$lp" && ! grep -q "${DOCKER_PORT}:${lp}" "${DOCKER_DIR}/compose.yaml"; then
@@ -1620,6 +1734,7 @@ EOF
                                 sleep 4; curl -fsS -m 3 "http://127.0.0.1:${DOCKER_PORT}" >/dev/null 2>&1 && cok=1 || cok=0
                             fi
                         fi
+
                         (cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" ps)
                         [ "$pok" -eq 1 ] && [ "$cok" -eq 1 ] && st_docker="yes" || { err "Docker FAIL: up=${pok}, curl=${cok}"; (cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" logs --tail 20) || true; }
                     else err "Ошибка docker compose up"; fi
@@ -1715,7 +1830,7 @@ EOF
         print_summary "BR-SRV" "SSH=${st_ssh}" "Samba=${st_samba}" "chrony=${st_chrony}" "docker=${st_docker}" "ansible=${st_ansible}"
     }
 
-    # --- 6. Sudoers на HQ-CLI ---
+    # --- 6. Sudoers на HQ-CLI (фикс alias grep через type -P!) ---
     setup_hq_cli_sudo() {
         local standalone="${1:-1}" st_sudo="no"
         set_ctx "HQ-CLI:SUDO"
@@ -1724,7 +1839,9 @@ EOF
         SUDO_CMDS=$(ask "Разрешённые команды (через запятую)" "$SUDO_CMDS")
         SUDO_NOPASSWD=$(ask_yn "Разрешить без пароля (NOPASSWD)? (д/н)" "$SUDO_NOPASSWD")
 
-        if ! id "$sample_u" >/dev/null 2>&1; then ensure_ad_daemon_ready "$sample_u" || true; fi
+        if ! id "$sample_u" >/dev/null 2>&1 || [ "$(su - "$sample_u" -c 'whoami' 2>/dev/null || true)" != "$sample_u" ]; then
+            ensure_ad_daemon_ready "$sample_u" || true
+        fi
         disable_krb5_popup
         control sudo public 2>/dev/null || true; hist "control sudo public"
 
@@ -1742,11 +1859,19 @@ EOF
             hq_gid="$mg"
         fi
 
+        # ВАЖНО: используем type -P (игнорирует алиасы вроде alias grep='grep --color=auto'!)
         local -a rcmds=(); local rc cc fp
         IFS=',' read -ra carr <<< "$SUDO_CMDS"
         for rc in "${carr[@]}"; do
             cc="$(echo "$rc" | xargs)"; [ -z "$cc" ] && continue
-            [[ "$cc" == /* ]] && fp="$cc" || fp="$(command -v "$cc" 2>/dev/null || echo "/usr/bin/${cc}")"
+            if [[ "$cc" == /* ]]; then
+                fp="$cc"
+            else
+                fp="$(type -P "$cc" 2>/dev/null || true)"
+                [ -z "$fp" ] && [ -x "/usr/bin/${cc}" ] && fp="/usr/bin/${cc}"
+                [ -z "$fp" ] && [ -x "/bin/${cc}" ] && fp="/bin/${cc}"
+                [ -z "$fp" ] && fp="/usr/bin/${cc}"
+            fi
             rcmds+=("$fp")
         done
         local cspec np=""; cspec="$(IFS=', '; echo "${rcmds[*]}")"; [ "$SUDO_NOPASSWD" = "y" ] && np="NOPASSWD: "
@@ -1953,6 +2078,7 @@ EOF
                 (systemctl is-active --quiet sssd 2>/dev/null && _ok "Служба sssd активна") || (systemctl is-active --quiet winbind 2>/dev/null && _ok "Служба winbind активна") || _fail "Нет активной службы SSSD/Winbind"
                 local tu="${HQ_USER_PREFIX}${HQ_USER_START}"
                 id "$tu" >/dev/null 2>&1 && _ok "Доменный юзер '$tu' виден ($(id -u "$tu"))" || _fail "Юзер '$tu' не найден"
+                [ "$(su - "$tu" -c 'whoami' 2>/dev/null || true)" = "$tu" ] && _ok "Вход PAM 'su - $tu' OK" || _fail "Вход PAM 'su - $tu' FAIL (проверьте /etc/pam.d/system-auth)"
                 [ -f /etc/sudoers.d/hq_restricted ] && visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1 && _ok "Sudoers валиден" || _fail "Sudoers не настроен"
                 curl -fsS -m 3 "http://hq-srv.${DOMAIN}:${WEB_PORT}" >/dev/null 2>&1 && _ok "http://hq-srv.${DOMAIN} OK" || _fail "http://hq-srv.${DOMAIN} FAIL"
                 curl -fsS -m 3 "http://br-srv.${DOMAIN}:${DOCKER_PORT}" >/dev/null 2>&1 && _ok "http://br-srv.${DOMAIN}:${DOCKER_PORT} OK" || _fail "http://br-srv.${DOMAIN}:${DOCKER_PORT} FAIL"
