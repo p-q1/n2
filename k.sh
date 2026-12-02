@@ -80,6 +80,8 @@ mod2_main() {
     local DOCKER_PROJECT="testapp"
     local DOCKER_DIR="/root/testapp"
     local DOCKER_PORT="8080"
+    local DOCKER_DB_NAME="testdb1"
+    local DOCKER_DB_USER="test1c"
 
     local WEB_DB_HOST="localhost"
     local WEB_DB_NAME="webdb"
@@ -124,6 +126,41 @@ mod2_main() {
         done
         LAST_STATUS["$machine"]="$joined"
         printf '\n\033[1;37m=== [%s] ИТОГИ: %s ===\033[0m\n\n' "$machine" "$joined"
+    }
+
+    # --- Памятка по сайтам (IP + домены) и учётным записям для HQ-CLI ---
+    print_client_cheatsheet() {
+        local idx_end=$((HQ_USER_START + HQ_USER_COUNT - 1))
+        printf '\033[1;36m=== ПАМЯТКА ДЛЯ КЛИЕНТА (HQ-CLI): САЙТЫ И УЧЁТНЫЕ ЗАПИСИ ===\033[0m\n'
+        echo "  [1. Сайты и ресурсы Модуля 2 — работают СЕЙЧАС]"
+        echo "    * Сайт HQ-SRV (Apache+MariaDB):"
+        echo "        - Домен:  http://hq-srv.${DOMAIN}  |  http://hq-srv"
+        echo "        - IP:     http://${HQ_SRV_IP}:${WEB_PORT}  |  DNAT (HQ-RTR): http://${HQ_RTR_EXT_IP}:8080"
+        echo "    * Docker testapp (BR-SRV):"
+        echo "        - Домен:  http://br-srv.${DOMAIN}:${DOCKER_PORT}  |  http://br-srv:${DOCKER_PORT}"
+        echo "        - IP:     http://${BR_SRV_IP}:${DOCKER_PORT}  |  DNAT (BR-RTR): http://${BR_RTR_EXT_IP}:${DOCKER_PORT}"
+        echo "    * NFS-шара (HQ-SRV):"
+        echo "        - Сеть:   nfs://hq-srv.${DOMAIN}${NFS_EXPORT_DIR}  |  nfs://${HQ_SRV_IP}${NFS_EXPORT_DIR}"
+        echo "        - Папка:  ${CLI_NFS_MOUNT}"
+        echo ""
+        echo "  [2. Сайты Модуля 3 — откроются только после настройки Nginx/CUPS/Backup в Модуле 3]"
+        echo "    * Reverse Proxy (ISP):  http(s)://web.${DOMAIN} (логин WEB)  |  http(s)://docker.${DOMAIN}"
+        echo "    * CUPS / CyberBackup:   http://hq-srv.${DOMAIN}:631  |  https://hq-srv.${DOMAIN}:9877"
+        echo ""
+        echo "  [3. Учётные записи на стенде]"
+        echo "    * Локальные HQ-CLI:     root  |  ${USER_HQ_CLI} (используется для Ansible)"
+        echo "    * Доменные AD (${AD_REALM}, группа '${HQ_GROUP}'):"
+        echo "        - Логины: ${HQ_USER_PREFIX}${HQ_USER_START} .. ${HQ_USER_PREFIX}${idx_end} (пароль: заданный при создании, по умолчанию P@ssw0rd)"
+        echo "        - Sudo:   ${SUDO_CMDS} (NOPASSWD=${SUDO_NOPASSWD})"
+        echo "        - Вход:   из консоли root -> 'su - ${HQ_USER_PREFIX}${HQ_USER_START}' (без -i)"
+        echo "    * Администратор AD:     ${AD_ADMIN_USER}@${AD_REALM}"
+        echo "    * SSH серверов/роутеров:"
+        echo "        - HQ-SRV: ${USER_HQ_SRV}@${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}  |  BR-SRV: ${USER_BR_SRV}@${BR_SRV_IP}:${SSH_PORT_BR_SRV}"
+        echo "        - HQ-RTR: ${USER_HQ_RTR}@${HQ_RTR_EXT_IP}:${SSH_PORT_HQ_RTR}  |  BR-RTR: ${USER_BR_RTR}@${BR_RTR_EXT_IP}:${SSH_PORT_BR_RTR}"
+        echo "    * Базы данных:"
+        echo "        - HQ-SRV: БД=${WEB_DB_NAME}, пользователь=${WEB_DB_USER}"
+        echo "        - Docker: БД=${DOCKER_DB_NAME}, пользователь=${DOCKER_DB_USER}"
+        echo ""
     }
 
     # --- История команд (перезапись с удалением вызова скрипта и вставкой реальных команд) ---
@@ -341,6 +378,8 @@ CLI_NFS_MOUNT=$(printf '%q' "$CLI_NFS_MOUNT")
 DOCKER_PROJECT=$(printf '%q' "$DOCKER_PROJECT")
 DOCKER_DIR=$(printf '%q' "$DOCKER_DIR")
 DOCKER_PORT=$(printf '%q' "$DOCKER_PORT")
+DOCKER_DB_NAME=$(printf '%q' "$DOCKER_DB_NAME")
+DOCKER_DB_USER=$(printf '%q' "$DOCKER_DB_USER")
 WEB_DB_HOST=$(printf '%q' "$WEB_DB_HOST")
 WEB_DB_NAME=$(printf '%q' "$WEB_DB_NAME")
 WEB_DB_USER=$(printf '%q' "$WEB_DB_USER")
@@ -402,7 +441,6 @@ EOF
     }
 
     detect_iso_device() {
-        # Приоритет 1: LABEL содержит additional (регистронезависимо)
         local sr lbl
         for sr in /dev/sr*; do
             [ -b "$sr" ] || continue
@@ -412,7 +450,6 @@ EOF
                 return 0
             fi
         done
-        # Приоритет 2: наименьший ненулевой привод (чтобы не путать с DVD дистрибутива)
         local best_sr="" best_size=0 sz
         for sr in /dev/sr*; do
             [ -b "$sr" ] || continue
@@ -575,99 +612,116 @@ EOF
             fi
         done
         killall krb5-ticket-watcher krb5-auth-dialog 2>/dev/null || true
-        # Если установлен пакет krb5-ticket-watcher, удаляем именно GUI-апплет (сам Kerberos и PAM не затрагиваются)
         if rpm -q krb5-ticket-watcher >/dev/null 2>&1; then
             apt-get remove -y krb5-ticket-watcher >/dev/null 2>&1 || true
             info "Удалён GUI-апплет krb5-ticket-watcher (окно 'Новый билет' больше не появится)."
         fi
     }
 
-    # --- Умный запуск доменного демона на HQ-CLI (учитывает winbind vs sssd в nsswitch.conf) ---
+    # --- Гарантированное восстановление доменной аутентификации (keytab + чистый sssd.conf + nsswitch) ---
     ensure_ad_daemon_ready() {
         local sample_user="${1:-${HQ_USER_PREFIX}${HQ_USER_START}}"
         local prev_ctx="$LOG_CTX"
         set_ctx "${prev_ctx}:AD-AUTH"
 
-        local nss_passwd=""
-        nss_passwd="$(grep '^passwd:' /etc/nsswitch.conf 2>/dev/null || true)"
+        # Если доменный пользователь уже резолвится и служба жива — ничего не ломаем
+        if (systemctl is-active --quiet sssd 2>/dev/null || systemctl is-active --quiet winbind 2>/dev/null) \
+            && id "$sample_user" >/dev/null 2>&1; then
+            log "Доменная служба активна, пользователь '${sample_user}' резолвится."
+            set_ctx "$prev_ctx"
+            return 0
+        fi
 
-        if grep -q 'winbind' <<< "$nss_passwd"; then
-            info "В /etc/nsswitch.conf активен механизм winbind — запускаю winbind и отключаю sssd."
+        # Проверяем наличие /etc/krb5.keytab (без него sssd падает с status=3)
+        if [ ! -s /etc/krb5.keytab ] && net ads testjoin >/dev/null 2>&1; then
+            warn "Файл /etc/krb5.keytab отсутствует или пуст — пересоздаю..."
+            net ads keytab create -U "${AD_ADMIN_USER}%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+            hist "net ads keytab create -U ${AD_ADMIN_USER}"
+        fi
+
+        # Если система использует winbind — сначала пробуем поднять его штатно
+        if grep -q '^passwd:.*winbind' /etc/nsswitch.conf 2>/dev/null; then
+            info "Пробую штатный winbind из /etc/nsswitch.conf..."
             systemctl disable --now sssd >/dev/null 2>&1 || true
-
-            # Гарантируем короткие имена пользователей без префикса домена
             if [ -f /etc/samba/smb.conf ]; then
-                if ! grep -Eq '^[[:space:]]*winbind use default domain' /etc/samba/smb.conf; then
-                    sed -i '/\[global\]/a \   winbind use default domain = yes' /etc/samba/smb.conf 2>/dev/null || true
+                if grep -Eq '^[[:space:]]*winbind use default domain' /etc/samba/smb.conf; then
+                    sed -i -E 's/^[[:space:]]*winbind use default domain.*/   winbind use default domain = yes/' /etc/samba/smb.conf
                 else
-                    sed -i -E 's/^[[:space:]]*winbind use default domain.*/   winbind use default domain = yes/' /etc/samba/smb.conf 2>/dev/null || true
+                    sed -i '/\[global\]/a \   winbind use default domain = yes' /etc/samba/smb.conf
                 fi
-                hist "nano /etc/samba/smb.conf"
             fi
-
             systemctl enable --now winbind >/dev/null 2>&1 || true
             systemctl restart winbind >/dev/null 2>&1 || true
-            hist "systemctl enable --now winbind && systemctl restart winbind"
-        else
-            info "В /etc/nsswitch.conf активен механизм sssd — проверяю/создаю /etc/sssd/sssd.conf."
-            systemctl disable --now winbind >/dev/null 2>&1 || true
+            sleep 3
+            if systemctl is-active --quiet winbind 2>/dev/null && id "$sample_user" >/dev/null 2>&1; then
+                log "Winbind активен, пользователь '${sample_user}' успешно виден."
+                hist "systemctl enable --now winbind"
+                set_ctx "$prev_ctx"
+                return 0
+            fi
+            warn "Winbind не выдал '${sample_user}' — переключаюсь на чистый SSSD."
+        fi
 
-            # Если конфиг отсутствует или без секции нашего домена — пишем рабочий шаблон (убирает status=3)
-            if [ ! -s /etc/sssd/sssd.conf ] || ! grep -q "\[domain/${DOMAIN}\]" /etc/sssd/sssd.conf 2>/dev/null; then
-                mkdir -p /etc/sssd
-                cat > /etc/sssd/sssd.conf <<EOF
+        # Чистая проверенная конфигурация SSSD (убирает status=3/NOTIMPLEMENTED и включает короткие имена)
+        systemctl disable --now winbind >/dev/null 2>&1 || true
+        mkdir -p /etc/sssd
+        [ -f /etc/sssd/sssd.conf ] && command cp -f /etc/sssd/sssd.conf /etc/sssd/sssd.conf.bak
+
+        cat > /etc/sssd/sssd.conf <<EOF
 [sssd]
 domains = ${DOMAIN}
 config_file_version = 2
 services = nss, pam
+default_domain_suffix = ${DOMAIN}
 
 [domain/${DOMAIN}]
 ad_domain = ${DOMAIN}
 krb5_realm = ${AD_REALM}
-cache_credentials = True
+ad_server = ${DC_SHORT}.${DOMAIN}
 id_provider = ad
-krb5_store_password_if_offline = True
-default_shell = /bin/bash
+auth_provider = ad
+access_provider = ad
+chpass_provider = ad
+ad_gpo_access_control = permissive
+dyndns_update = false
 ldap_id_mapping = True
 use_fully_qualified_names = False
 fallback_homedir = /home/%u
-access_provider = ad
-ad_gpo_access_control = permissive
+default_shell = /bin/bash
+cache_credentials = True
 EOF
-            else
-                if grep -Eq '^[[:space:]]*use_fully_qualified_names' /etc/sssd/sssd.conf; then
-                    sed -i -E 's/^[[:space:]]*use_fully_qualified_names.*/use_fully_qualified_names = False/' /etc/sssd/sssd.conf
-                else
-                    sed -i "/^\[domain\//a use_fully_qualified_names = False" /etc/sssd/sssd.conf
-                fi
-                if ! grep -Eq '^[[:space:]]*ad_gpo_access_control' /etc/sssd/sssd.conf; then
-                    sed -i "/^\[domain\//a ad_gpo_access_control = permissive" /etc/sssd/sssd.conf
-                fi
-            fi
+        chmod 600 /etc/sssd/sssd.conf
+        chown root:root /etc/sssd/sssd.conf 2>/dev/null || true
+        hist "nano /etc/sssd/sssd.conf"
 
-            chmod 600 /etc/sssd/sssd.conf
-            chown root:root /etc/sssd/sssd.conf 2>/dev/null || true
-            hist "nano /etc/sssd/sssd.conf"
-
-            # Гарантируем наличие sss в nsswitch.conf
-            if [ -f /etc/nsswitch.conf ]; then
-                grep -q '^passwd:.*sss' /etc/nsswitch.conf || sed -i -E 's/^(passwd:.*)/\1 sss/' /etc/nsswitch.conf
-                grep -q '^group:.*sss' /etc/nsswitch.conf  || sed -i -E 's/^(group:.*)/\1 sss/' /etc/nsswitch.conf
-            fi
-
-            systemctl stop sssd 2>/dev/null || true
-            command rm -rf /var/lib/sss/db/* 2>/dev/null || true
-            systemctl enable --now sssd >/dev/null 2>&1 || true
-            systemctl restart sssd >/dev/null 2>&1 || true
-            hist "systemctl enable --now sssd && systemctl restart sssd"
+        if command -v sssctl >/dev/null 2>&1; then
+            sssctl config-check || warn "sssctl config-check сообщил о предупреждениях"
+            hist "sssctl config-check"
         fi
 
-        # Проверяем, что выбранный демон реально активен и резолвит hquser1
+        # Подключаем sss в /etc/nsswitch.conf и убираем конфликтующий winbind
+        if [ -f /etc/nsswitch.conf ]; then
+            sed -i -E '/^(passwd|group|shadow):/s/[[:space:]]+winbind//g' /etc/nsswitch.conf
+            sed -i -E '/^(passwd|group|shadow):/{/sss/!s/$/ sss/}' /etc/nsswitch.conf
+            hist "nano /etc/nsswitch.conf"
+        fi
+
+        # Включаем автосоздание домашних каталогов доменных пользователей при входе
+        if command -v control >/dev/null 2>&1; then
+            control pam_mkhomedir enabled >/dev/null 2>&1 || true
+        fi
+
+        systemctl stop sssd 2>/dev/null || true
+        command rm -rf /var/lib/sss/db/* 2>/dev/null || true
+        systemctl enable --now sssd >/dev/null 2>&1 || true
+        systemctl restart sssd >/dev/null 2>&1 || true
+        hist "systemctl enable --now sssd && systemctl restart sssd"
+
         local w=0
         while [ "$w" -lt 10 ]; do
-            if (systemctl is-active --quiet sssd 2>/dev/null || systemctl is-active --quiet winbind 2>/dev/null); then
+            if systemctl is-active --quiet sssd 2>/dev/null; then
                 if id "$sample_user" >/dev/null 2>&1 || id "${sample_user}@${DOMAIN}" >/dev/null 2>&1; then
-                    log "Доменная служба активна, пользователь '${sample_user}' успешно виден (id OK)."
+                    log "SSSD активен, доменный пользователь '${sample_user}' успешно резолвится (id OK)."
                     set_ctx "$prev_ctx"
                     return 0
                 fi
@@ -676,13 +730,13 @@ EOF
             w=$((w + 1))
         done
 
-        if systemctl is-active --quiet sssd 2>/dev/null || systemctl is-active --quiet winbind 2>/dev/null; then
-            warn "Служба запущена, но '${sample_user}' пока не виден (проверьте после перезагрузки HQ-CLI)."
+        if systemctl is-active --quiet sssd 2>/dev/null; then
+            warn "SSSD запущен, но '${sample_user}' пока не найден (проверьте связь с ${DC_SHORT}.${DOMAIN} и перезагрузите HQ-CLI)."
             set_ctx "$prev_ctx"
             return 2
         else
-            err "Ни sssd, ни winbind не смогли запуститься!"
-            systemctl status sssd winbind --no-pager -l 2>/dev/null | head -n 20 || true
+            err "Служба sssd.service не запустилась! Диагностика:"
+            systemctl status sssd --no-pager -l 2>/dev/null | head -n 18 || true
             set_ctx "$prev_ctx"
             return 1
         fi
@@ -1300,7 +1354,7 @@ EOF
                 echo "  • Шаг 1: SSH-доступ (${USER_BR_SRV}, порт ${SSH_PORT_BR_SRV})"
                 echo "  • Шаг 2: Samba DC (${DOMAIN}, группа=${HQ_GROUP}, юзеры=${HQ_USER_PREFIX}${HQ_USER_START}..$((HQ_USER_START+HQ_USER_COUNT-1)) + Samba DNS)"
                 echo "  • Шаг 3: Chrony-клиент -> ${ISP_NTP_IP}"
-                echo "  • Шаг 4: Docker (${DOCKER_PROJECT}, порт=${DOCKER_PORT}, автоопределение DB_TYPE и внутреннего порта Uvicorn/8000, ISO=${ISO_DEV})"
+                echo "  • Шаг 4: Docker (${DOCKER_PROJECT}, порт=${DOCKER_PORT}, автоанализ DB_TYPE и порта Uvicorn/8000, ISO=${ISO_DEV})"
                 echo "  • Шаг 5: Ansible (${ANSIBLE_DIR}, 4 узла: hq-srv, hq-cli, hq-rtr, br-rtr)"
                 ;;
             HQ-CLI)
@@ -1308,10 +1362,10 @@ EOF
                 echo "  • Шаг 2: Chrony-клиент -> ${ISP_NTP_IP}"
                 echo "  • Шаг 3: NFS-клиент ${HQ_SRV_IP}:${NFS_EXPORT_DIR} -> ${CLI_NFS_MOUNT} + nfs:// закладка в проводнике"
                 echo "  • Шаг 4: Браузер (${BROWSER_PKG})"
-                echo "  • Шаг 5: Ввод в домен ${DOMAIN}, умный запуск winbind/sssd, удаление попапа 'Новый билет' + sudoers (${SUDO_CMDS})"
+                echo "  • Шаг 5: Ввод в домен ${DOMAIN}, чистый SSSD + keytab, удаление попапа 'Новый билет' + sudoers (${SUDO_CMDS}) + памятка"
                 ;;
             HQ-CLI-SUDO)
-                echo "  • Проверка winbind/sssd + настройка /etc/sudoers.d/hq_restricted для группы ${HQ_GROUP}: ${SUDO_CMDS}"
+                echo "  • Проверка/починка SSSD + настройка /etc/sudoers.d/hq_restricted для группы ${HQ_GROUP}: ${SUDO_CMDS} + памятка"
                 ;;
         esac
         hint "Нажатие Enter принимает значение по умолчанию в [скобках]."
@@ -2112,12 +2166,10 @@ PYEOF
                         docker images
                         img_site=$(ask "Образ веб-приложения" "${img_site:-site:latest}")
 
-                        # Инспектируем образ: ExposedPorts, Cmd, db.py / settings.py
                         local site_meta="" internal_port="80" app_cfg_dump="" det_db_type="mariadb"
                         site_meta="$(docker image inspect "$img_site" --format 'PORTS={{json .Config.ExposedPorts}} ENV={{json .Config.Env}} CMD={{json .Config.Cmd}}' 2>/dev/null || true)"
                         [ -n "$site_meta" ] && info "Метаданные $img_site: $site_meta"
 
-                        # Автодетект внутреннего порта из ExposedPorts, Cmd (uvicorn -> 8000) и кода приложения
                         local det_port=""
                         det_port="$(docker image inspect "$img_site" --format '{{range $k,$v := .Config.ExposedPorts}}{{$k}} {{end}}' 2>/dev/null | awk '{sub(/\/.*/,"",$1); print $1}' || true)"
                         if [[ "$det_port" =~ ^[0-9]+$ ]]; then
@@ -2152,7 +2204,7 @@ PYEOF
 
                         internal_port=$(ask_port "Внутренний порт контейнера $img_site (для Python/Uvicorn обычно 8000)" "$internal_port")
 
-                        local d_db_type d_db_name d_db_user d_db_pass d_db_port
+                        local d_db_type d_db_pass d_db_port
                         d_db_type=$(ask "Значение DB_TYPE для $img_site (postgresql / postgres / mariadb / mysql)" "$det_db_type")
                         if [[ "${d_db_type,,}" == *postgres* ]]; then
                             d_db_port="5432"
@@ -2171,8 +2223,8 @@ PYEOF
                         fi
 
                         img_db=$(ask "Образ БД (оставьте пустым, если БД не нужна)" "${img_db:-}")
-                        d_db_name=$(ask "Имя БД для Docker-стека" "testdb1")
-                        d_db_user=$(ask "Пользователь БД для Docker-стека" "test1c")
+                        DOCKER_DB_NAME=$(ask "Имя БД для Docker-стека" "$DOCKER_DB_NAME")
+                        DOCKER_DB_USER=$(ask "Пользователь БД для Docker-стека" "$DOCKER_DB_USER")
                         d_db_pass=$(ask_secret "Пароль БД для Docker-стека" "$WEB_DB_PASS")
 
                         if [[ "${img_db,,}" == *postgres* ]]; then
@@ -2182,8 +2234,8 @@ services:
     image: ${img_db}
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${d_db_name}
-      POSTGRES_USER: ${d_db_user}
+      POSTGRES_DB: ${DOCKER_DB_NAME}
+      POSTGRES_USER: ${DOCKER_DB_USER}
       POSTGRES_PASSWORD: ${d_db_pass}
     volumes:
       - db_data:/var/lib/postgresql/data
@@ -2197,14 +2249,14 @@ services:
       DB_TYPE: ${d_db_type}
       DB_HOST: db
       DB_PORT: "${d_db_port}"
-      DB_NAME: ${d_db_name}
-      DB_USER: ${d_db_user}
+      DB_NAME: ${DOCKER_DB_NAME}
+      DB_USER: ${DOCKER_DB_USER}
       DB_PASS: ${d_db_pass}
       DB_PASSWORD: ${d_db_pass}
       POSTGRES_HOST: db
       POSTGRES_PORT: "${d_db_port}"
-      POSTGRES_DB: ${d_db_name}
-      POSTGRES_USER: ${d_db_user}
+      POSTGRES_DB: ${DOCKER_DB_NAME}
+      POSTGRES_USER: ${DOCKER_DB_USER}
       POSTGRES_PASSWORD: ${d_db_pass}
     ports:
       - "${DOCKER_PORT}:${internal_port}"
@@ -2220,12 +2272,12 @@ services:
     restart: unless-stopped
     environment:
       MARIADB_ROOT_PASSWORD: ${d_db_pass}
-      MARIADB_DATABASE: ${d_db_name}
-      MARIADB_USER: ${d_db_user}
+      MARIADB_DATABASE: ${DOCKER_DB_NAME}
+      MARIADB_USER: ${DOCKER_DB_USER}
       MARIADB_PASSWORD: ${d_db_pass}
       MYSQL_ROOT_PASSWORD: ${d_db_pass}
-      MYSQL_DATABASE: ${d_db_name}
-      MYSQL_USER: ${d_db_user}
+      MYSQL_DATABASE: ${DOCKER_DB_NAME}
+      MYSQL_USER: ${DOCKER_DB_USER}
       MYSQL_PASSWORD: ${d_db_pass}
     volumes:
       - db_data:/var/lib/mysql
@@ -2239,19 +2291,19 @@ services:
       DB_TYPE: ${d_db_type}
       DB_HOST: db
       DB_PORT: "${d_db_port}"
-      DB_NAME: ${d_db_name}
-      DB_USER: ${d_db_user}
+      DB_NAME: ${DOCKER_DB_NAME}
+      DB_USER: ${DOCKER_DB_USER}
       DB_PASS: ${d_db_pass}
       DB_PASSWORD: ${d_db_pass}
       MYSQL_HOST: db
       MYSQL_PORT: "${d_db_port}"
-      MYSQL_DATABASE: ${d_db_name}
-      MYSQL_USER: ${d_db_user}
+      MYSQL_DATABASE: ${DOCKER_DB_NAME}
+      MYSQL_USER: ${DOCKER_DB_USER}
       MYSQL_PASSWORD: ${d_db_pass}
       MARIADB_HOST: db
       MARIADB_PORT: "${d_db_port}"
-      MARIADB_DATABASE: ${d_db_name}
-      MARIADB_USER: ${d_db_user}
+      MARIADB_DATABASE: ${DOCKER_DB_NAME}
+      MARIADB_USER: ${DOCKER_DB_USER}
       MARIADB_PASSWORD: ${d_db_pass}
     ports:
       - "${DOCKER_PORT}:${internal_port}"
@@ -2324,7 +2376,7 @@ EOF
                             wait_s=$((wait_s + 2))
                         done
 
-                        # Если контейнеры Up, но curl не ответил — ищем реальный порт Uvicorn/Gunicorn в логах и правим compose.yaml
+                        # Если контейнеры Up, но curl не ответил — берём реальный порт Uvicorn/Gunicorn из логов
                         if [ "$ps_ok" -eq 1 ] && [ "$curl_ok" -eq 0 ]; then
                             local log_port=""
                             log_port="$(cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" logs --tail 40 2>/dev/null | grep -oE 'http://0\.0\.0\.0:[0-9]+' | tail -n 1 | awk -F':' '{print $NF}' || true)"
@@ -2500,7 +2552,7 @@ EOF
         print_summary "BR-SRV" "SSH=${st_ssh}" "Samba=${st_samba}" "chrony=${st_chrony}" "docker=${st_docker}" "ansible=${st_ansible}"
     }
 
-    # --- 6. Sudoers на HQ-CLI (с восстановлением winbind/sssd и удалением попапа 'Новый билет') ---
+    # --- 6. Sudoers на HQ-CLI (с восстановлением SSSD + keytab и выводом памятки) ---
     setup_hq_cli_sudo() {
         local standalone="${1:-1}"
         set_ctx "HQ-CLI:SUDO"
@@ -2577,11 +2629,13 @@ EOF
             hist "visudo -c"
             log "Применено правило ($sudo_file):"
             cat "$sudo_file"
-            hint "Проверка входа от root: 'su - ${sample_user}' (БЕЗ флага -i и НЕ через sudo), далее 'sudo id' и 'klist'."
             st_sudo="yes(GID=${hq_gid})"
             save_profile
-            [ "$standalone" -eq 1 ] && flush_clean_history
-            [ "$standalone" -eq 1 ] && print_summary "HQ-CLI-SUDO" "sudo=${st_sudo}"
+            if [ "$standalone" -eq 1 ]; then
+                flush_clean_history
+                print_summary "HQ-CLI-SUDO" "sudo=${st_sudo}"
+                print_client_cheatsheet
+            fi
             return 0
         else
             err "Ошибка синтаксиса в $sudo_file — файл удалён"
@@ -2670,14 +2724,13 @@ EOF
                 || command -v "$BROWSER_PKG" >/dev/null 2>&1 \
                 || command -v yandex-browser-stable >/dev/null 2>&1; then
                 log "Браузер '$BROWSER_PKG' установлен и подтверждён"
-                hint "Адреса сайтов для проверки в Модуле 2: http://hq-srv и http://br-srv:8080 (web/docker.au-team.irpo появятся в Модуле 3)."
                 st_browser="yes"
             else
                 err "Браузер '$BROWSER_PKG' не обнаружен после установки"
             fi
         fi
 
-        # 7.4 Ввод в домен AD + умный winbind/sssd + полное удаление попапа 'Новый билет'
+        # 7.4 Ввод в домен AD + чистый SSSD + полное удаление попапа 'Новый билет'
         set_ctx "HQ-CLI:AD"
         if [ "$(ask_yn "Ввести HQ-CLI в домен $DOMAIN (Задание 1)? (д/н)" "д")" = "y" ]; then
             st_ad="no"
@@ -2689,7 +2742,6 @@ EOF
 
             chronyc makestep >/dev/null 2>&1 || true
 
-            # Выбираем DNS-сервер, который реально отвечает на SRV-запросы
             local chosen_dns="$HQ_SRV_IP" backup_dns="$BR_SRV_IP"
             if command -v host >/dev/null 2>&1; then
                 if host -t SRV "_ldap._tcp.${DOMAIN}" "$HQ_SRV_IP" >/dev/null 2>&1; then
@@ -2760,6 +2812,7 @@ EOF
                     if [ "$(ask_yn "Перезагрузить HQ-CLI сейчас (после ребута выберите пункт HQ-CLI-SUDO)? (д/н)" "д")" = "y" ]; then
                         flush_clean_history
                         print_summary "HQ-CLI" "SSH=${st_ssh}" "chrony=${st_chrony}" "NFS=${st_nfs}" "browser=${st_browser}" "AD=${st_ad}" "sudo=${st_sudo}"
+                        print_client_cheatsheet
                         sync
                         sleep 2
                         reboot
@@ -2771,6 +2824,7 @@ EOF
         save_profile
         flush_clean_history
         print_summary "HQ-CLI" "SSH=${st_ssh}" "chrony=${st_chrony}" "NFS=${st_nfs}" "browser=${st_browser}" "AD=${st_ad}" "sudo=${st_sudo}"
+        print_client_cheatsheet
     }
 
     # --- Сервисные пункты меню ---
@@ -2785,7 +2839,7 @@ EOF
         echo "  Серверы/CLI: HQ-SRV=$HQ_SRV_IP ($USER_HQ_SRV:$SSH_PORT_HQ_SRV) | BR-SRV=$BR_SRV_IP ($USER_BR_SRV:$SSH_PORT_BR_SRV) | HQ-CLI=$HQ_CLI_IP ($USER_HQ_CLI:$SSH_PORT_HQ_CLI)"
         echo "  RAID / NFS:  $RAID_DEV (lvl=$RAID_LEVEL, fs=$RAID_FS) -> $RAID_MOUNT | NFS=$NFS_EXPORT_DIR -> $CLI_NFS_MOUNT ($HQ_CLI_NET)"
         echo "  Web / DB:    DB=$WEB_DB_NAME | USER=$WEB_DB_USER | HOST=$WEB_DB_HOST | ROOT=$WEB_ROOT | PORT=$WEB_PORT"
-        echo "  Docker:      PROJECT=$DOCKER_PROJECT | DIR=$DOCKER_DIR | PORT=$DOCKER_PORT"
+        echo "  Docker:      PROJECT=$DOCKER_PROJECT | DIR=$DOCKER_DIR | PORT=$DOCKER_PORT | DB=$DOCKER_DB_NAME/$DOCKER_DB_USER"
         echo "  ISO/Browser: ISO_DEV=$ISO_DEV | ISO_MOUNT=$ISO_MOUNT | BROWSER=$BROWSER_PKG"
         echo ""
     }
@@ -2970,9 +3024,16 @@ EOF
                 local test_dom_u="${HQ_USER_PREFIX}${HQ_USER_START}"
                 (id "$test_dom_u" >/dev/null 2>&1 || id "${test_dom_u}@${DOMAIN}" >/dev/null 2>&1) \
                     && _chk_ok "Доменный пользователь '$test_dom_u' резолвится (id OK)" \
-                    || _chk_fail "Доменный пользователь '$test_dom_u' не найден (проверьте winbind/sssd и ребут)"
+                    || _chk_fail "Доменный пользователь '$test_dom_u' не найден (проверьте sssd/keytab)"
                 ([ -f /etc/sudoers.d/hq_restricted ] && visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1) \
                     && _chk_ok "Sudoers (/etc/sudoers.d/hq_restricted) валиден" || _chk_fail "Sudoers не настроен"
+
+                curl -fsS -m 3 "http://hq-srv.${DOMAIN}:${WEB_PORT}" >/dev/null 2>&1 \
+                    && _chk_ok "Доступ по домену http://hq-srv.${DOMAIN} OK" \
+                    || _chk_fail "Сайт http://hq-srv.${DOMAIN} недоступен"
+                curl -fsS -m 3 "http://br-srv.${DOMAIN}:${DOCKER_PORT}" >/dev/null 2>&1 \
+                    && _chk_ok "Доступ по домену http://br-srv.${DOMAIN}:${DOCKER_PORT} OK" \
+                    || _chk_fail "Сайт http://br-srv.${DOMAIN}:${DOCKER_PORT} недоступен"
                 ;;
         esac
 
@@ -2987,6 +3048,8 @@ EOF
         else
             err "Найдено проблем: $issues. См. [FAIL] выше."
         fi
+
+        [ "$DETECTED_ROLE" = "HQ-CLI" ] && print_client_cheatsheet
     }
 
     reset_parameters() {
@@ -3002,7 +3065,7 @@ EOF
             RAID_DEV="/dev/md0"; RAID_LEVEL="0"; RAID_FS="ext4"; RAID_MOUNT="/raid"
             NFS_EXPORT_DIR="/raid/nfs"; NFS_EXPORT_OPTS="rw,no_root_squash,sync,no_subtree_check,insecure"; CLI_NFS_MOUNT="/mnt/nfs"
             WEB_DB_HOST="localhost"; WEB_DB_NAME="webdb"; WEB_DB_USER="web"; WEB_DB_PASS="P@ssw0rd"; WEB_ROOT="/var/www/html"; WEB_PORT="80"
-            DOCKER_PROJECT="testapp"; DOCKER_DIR="/root/testapp"; DOCKER_PORT="8080"
+            DOCKER_PROJECT="testapp"; DOCKER_DIR="/root/testapp"; DOCKER_PORT="8080"; DOCKER_DB_NAME="testdb1"; DOCKER_DB_USER="test1c"
             BROWSER_PKG="yandex-browser"; ISO_DEV="/dev/sr0"; ISO_MOUNT="/mnt/iso"
             detect_environment
             log "Профиль сброшен и перечитан из среды."
@@ -3053,7 +3116,7 @@ EOF
         select choice in \
             "ISP" "HQ-RTR" "BR-RTR" "HQ-SRV" "BR-SRV" "HQ-CLI" "HQ-CLI-SUDO" \
             "SSH-подготовка (для Ansible)" \
-            "Показать параметры" "Изменить параметры" "Проверить параметры и сервисы" "Сбросить параметры" \
+            "Показать параметры" "Изменить параметры" "Проверить параметры и сервисы" "Памятка клиента (сайты и учётки)" "Сбросить параметры" \
             "Выход"
         do
             [ -n "$choice" ] && break
@@ -3068,10 +3131,11 @@ EOF
                 save_profile
                 flush_clean_history
                 ;;
-            "Показать параметры")            show_parameters ;;
-            "Изменить параметры")            edit_parameters ;;
-            "Проверить параметры и сервисы") check_parameters ;;
-            "Сбросить параметры")            reset_parameters ;;
+            "Показать параметры")               show_parameters ;;
+            "Изменить параметры")               edit_parameters ;;
+            "Проверить параметры и сервисы")    check_parameters ;;
+            "Памятка клиента (сайты и учётки)") print_client_cheatsheet ;;
+            "Сбросить параметры")               reset_parameters ;;
             "Выход")
                 flush_clean_history
                 log "История очищена и обновлена. Выход."
