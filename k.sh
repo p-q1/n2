@@ -210,7 +210,7 @@ mod2_main() {
         done
     }
 
-    # --- Единая проверка установки браузера (с учётом виртуальных пакетов ALT вроде yandex-browser -> yandex-browser-stable) ---
+    # --- Единая проверка установки браузера (включая yandex-browser-stable) ---
     is_browser_installed() {
         local pkg="${1:-$BROWSER_PKG}"
         rpm -q "$pkg" >/dev/null 2>&1 && return 0
@@ -400,84 +400,110 @@ mod2_main() {
         fi
     }
 
-    # --- Полное переключение всех PAM-симлинков system-auth* на winbind (фикс system-auth-use_first_pass-sss!) ---
+    # --- Проверка наличия PAM-модуля в системе ---
+    has_pam_so() {
+        local mod="$1"
+        [ -f "/lib64/security/${mod}" ] || [ -f "/lib/security/${mod}" ] || [ -f "/usr/lib64/security/${mod}" ] || [ -f "/usr/lib/security/${mod}" ]
+    }
+
+    # --- Принудительная сборка чистого PAM-стека под Winbind (фиксит и su, и графический вход GDM/LightDM!) ---
     switch_pam_to_winbind() {
-        local pam_wb="" pkg
-        pam_wb="$(find /lib64/security /lib/security /usr/lib64/security /usr/lib/security -maxdepth 2 -name 'pam_winbind.so' 2>/dev/null | head -n 1 || true)"
-        if [ -z "$pam_wb" ]; then
-            for pkg in samba-winbind samba-winbind-clients pam_winbind task-auth-ad-winbind; do
-                apt-get install -y "$pkg" >/dev/null 2>&1 || true
-            done
+        # 1. Гарантируем наличие pam_winbind.so (в ALT apt-rpm умеет ставить пакет прямо по пути к файлу!)
+        if ! has_pam_so "pam_winbind.so"; then
+            info "Модуль pam_winbind.so не найден — устанавливаю через apt-get..."
+            apt_install /lib64/security/pam_winbind.so >/dev/null 2>&1 || \
+            apt_install samba-winbind-clients samba-winbind task-auth-ad-winbind >/dev/null 2>&1 || true
+        fi
+        if ! has_pam_so "pam_winbind.so"; then
+            err "Критический сбой: файл pam_winbind.so отсутствует в /lib64/security!"
+            return 1
         fi
 
-        # 1. Переключаем ВСЕ симлинки /etc/pam.d/system-auth* с *-sss* на *-winbind*
-        [ -f /etc/pam.d/system-auth-winbind ] && ln -sf system-auth-winbind /etc/pam.d/system-auth
-        [ -f /etc/pam.d/system-auth-use_first_pass-winbind ] && ln -sf system-auth-use_first_pass-winbind /etc/pam.d/system-auth-use_first_pass
-        [ -f /etc/pam.d/system-auth-winbind-only ] && [ -L /etc/pam.d/system-auth-only ] && ln -sf system-auth-winbind-only /etc/pam.d/system-auth-only
-        [ -f /etc/pam.d/system-auth-use_first_pass-winbind-only ] && [ -L /etc/pam.d/system-auth-use_first_pass-only ] && ln -sf system-auth-use_first_pass-winbind-only /etc/pam.d/system-auth-use_first_pass-only
+        # 2. Чистый /etc/security/pam_winbind.conf (krb5_auth = no, чтобы Kerberos не ломал вход по паролю)
+        mkdir -p /etc/security
+        cat > /etc/security/pam_winbind.conf <<'WBCONF'
+[global]
+debug = no
+cached_login = yes
+krb5_auth = no
+mkhomedir = yes
+WBCONF
+        hist "nano /etc/security/pam_winbind.conf"
 
-        local p_link p_tgt p_new
-        for p_link in /etc/pam.d/system-auth*; do
-            [ -L "$p_link" ] || continue
-            p_tgt="$(readlink "$p_link" 2>/dev/null || true)"
-            if [[ "$p_tgt" == *-sss* ]]; then
-                p_new="${p_tgt//-sss/-winbind}"
-                if [ -f "/etc/pam.d/${p_new}" ]; then
-                    ln -sf "$p_new" "$p_link"
-                    info "PAM симлинк переключён: $(basename "$p_link") -> $p_new"
-                fi
-            fi
-        done
-        hist "ln -sf system-auth-winbind /etc/pam.d/system-auth && ln -sf system-auth-use_first_pass-winbind /etc/pam.d/system-auth-use_first_pass"
+        # 3. Бэкап и принудительная перезапись чистых файлов PAM (без битых правил штатного шаблона ALT)
+        [ -f /etc/pam.d/system-auth-winbind ] && [ ! -f /etc/pam.d/system-auth-winbind.orig ] && \
+            command cp -f /etc/pam.d/system-auth-winbind /etc/pam.d/system-auth-winbind.orig
+        [ -f /etc/pam.d/system-auth-use_first_pass-winbind ] && [ ! -f /etc/pam.d/system-auth-use_first_pass-winbind.orig ] && \
+            command cp -f /etc/pam.d/system-auth-use_first_pass-winbind /etc/pam.d/system-auth-use_first_pass-winbind.orig
 
-        # 2. Если штатных файлов winbind не оказалось — создаём чистые конфиги
-        if [ ! -f /etc/pam.d/system-auth-winbind ]; then
-            cat > /etc/pam.d/system-auth-winbind <<'PAMEOF'
+        local sess_lines=""
+        has_pam_so "pam_limits.so"    && sess_lines+=$'session     required      pam_limits.so\n'
+        has_pam_so "pam_mkhomedir.so" && sess_lines+=$'session     required      pam_mkhomedir.so skel=/etc/skel umask=0022\n'
+        sess_lines+=$'session     optional      pam_winbind.so\n'
+        has_pam_so "pam_systemd.so"   && sess_lines+=$'session     optional      pam_systemd.so\n'
+        sess_lines+=$'session     required      pam_permit.so\n'
+
+        local env_line=""
+        has_pam_so "pam_env.so" && env_line=$'auth        required      pam_env.so\n'
+
+        cat > /etc/pam.d/system-auth-winbind <<EOF
 #%PAM-1.0
-auth        sufficient    pam_tcb.so shadow fork prefix=$2y$ count=8 nullok
-auth        sufficient    pam_winbind.so use_first_pass krb5_auth krb5_ccache_type=FILE
+${env_line}auth        sufficient    pam_tcb.so shadow fork nullok
+auth        sufficient    pam_winbind.so try_first_pass
 auth        required      pam_deny.so
 
 account     sufficient    pam_tcb.so shadow fork
 account     sufficient    pam_winbind.so
 account     required      pam_deny.so
 
-password    sufficient    pam_winbind.so use_authtok
-password    sufficient    pam_tcb.so use_authtok shadow fork prefix=$2y$ count=8 write_to=tcb
+password    sufficient    pam_winbind.so try_first_pass
+password    sufficient    pam_tcb.so use_authtok shadow fork prefix=\$2y\$ count=8 write_to=tcb
 password    required      pam_deny.so
 
-session     required      pam_mkhomedir.so skel=/etc/skel umask=0022
-session     optional      pam_winbind.so
-session     required      pam_tcb.so
-PAMEOF
-            ln -sf system-auth-winbind /etc/pam.d/system-auth
-            ln -sf system-auth-winbind /etc/pam.d/system-auth-use_first_pass
-        fi
+${sess_lines}
+EOF
 
-        # 3. Убираем случайные упоминания pam_sss.so в активных файлах winbind и гарантируем pam_mkhomedir
-        local cur_f
-        for cur_f in /etc/pam.d/system-auth-winbind /etc/pam.d/system-auth-use_first_pass-winbind; do
-            [ -f "$cur_f" ] || continue
-            if grep -q 'pam_sss\.so' "$cur_f"; then
-                sed -i -E 's/pam_sss\.so/pam_winbind.so/g' "$cur_f"
+        cat > /etc/pam.d/system-auth-use_first_pass-winbind <<EOF
+#%PAM-1.0
+${env_line}auth        sufficient    pam_tcb.so shadow fork nullok try_first_pass
+auth        sufficient    pam_winbind.so try_first_pass
+auth        required      pam_deny.so
+
+account     sufficient    pam_tcb.so shadow fork
+account     sufficient    pam_winbind.so
+account     required      pam_deny.so
+
+password    sufficient    pam_winbind.so try_first_pass
+password    sufficient    pam_tcb.so use_authtok shadow fork prefix=\$2y\$ count=8 write_to=tcb
+password    required      pam_deny.so
+
+${sess_lines}
+EOF
+
+        # 4. Переключаем ВСЕ симлинки /etc/pam.d/system-auth* на winbind
+        ln -sf system-auth-winbind /etc/pam.d/system-auth
+        ln -sf system-auth-use_first_pass-winbind /etc/pam.d/system-auth-use_first_pass
+        local p_link p_tgt p_new
+        for p_link in /etc/pam.d/system-auth*; do
+            [ -L "$p_link" ] || continue
+            p_tgt="$(readlink "$p_link" 2>/dev/null || true)"
+            if [[ "$p_tgt" == *-sss* ]]; then
+                p_new="${p_tgt//-sss/-winbind}"
+                [ -f "/etc/pam.d/${p_new}" ] && ln -sf "$p_new" "$p_link"
             fi
         done
 
-        local cur_pam
-        cur_pam="$(readlink -f /etc/pam.d/system-auth 2>/dev/null || echo /etc/pam.d/system-auth)"
-        if [ -f "$cur_pam" ] && ! grep -q 'pam_mkhomedir\.so' "$cur_pam"; then
-            echo "session     required      pam_mkhomedir.so skel=/etc/skel umask=0022" >> "$cur_pam"
-        fi
         command -v control >/dev/null 2>&1 && control pam_mkhomedir enabled >/dev/null 2>&1 || true
+        hist "nano /etc/pam.d/system-auth-winbind && ln -sf system-auth-winbind /etc/pam.d/system-auth"
+        return 0
     }
 
-    # --- Гарантированный запуск доменной аутентификации (SSSD + полный Winbind+PAM фолбэк) ---
+    # --- Гарантированный запуск доменной аутентификации (SSSD -> полный Winbind+PAM фолбэк) ---
     ensure_ad_daemon_ready() {
         local sample_user="${1:-${HQ_USER_PREFIX}${HQ_USER_START}}"
         local prev_ctx="$LOG_CTX"
         set_ctx "${prev_ctx}:AD-AUTH"
 
-        # Быстрая проверка: и id, и реальный вход su должны работать
         if (systemctl is-active --quiet sssd 2>/dev/null || systemctl is-active --quiet winbind 2>/dev/null) \
             && id "$sample_user" >/dev/null 2>&1 \
             && [ "$(su - "$sample_user" -c 'whoami' 2>/dev/null || true)" = "$sample_user" ]; then
@@ -514,7 +540,7 @@ EOF
             hist "nano /etc/krb5.conf"
         fi
 
-        # 2. Уровень 1: SSSD (ищем системный memberof.so НЕ из samba/ldb.mit, чистим битый drop-in)
+        # 2. Уровень 1: SSSD (убираем битый drop-in, пробуем системный memberof.so)
         apt-get install -y sssd sssd-ad sssd-krb5 sssd-tools >/dev/null 2>&1 || true
         command rm -f /etc/systemd/system/sssd.service.d/ldb.conf 2>/dev/null || true
         local ldb_mod="" ldb_dir=""
@@ -523,7 +549,6 @@ EOF
             ldb_dir="$(dirname "$ldb_mod")"
             mkdir -p /etc/systemd/system/sssd.service.d
             printf '[Service]\nEnvironment=LDB_MODULES_PATH=%s\n' "$ldb_dir" > /etc/systemd/system/sssd.service.d/ldb.conf
-            info "Задан системный LDB_MODULES_PATH=${ldb_dir} для sssd.service"
         fi
         systemctl daemon-reload 2>/dev/null || true
 
@@ -568,7 +593,6 @@ EOF
         chmod 600 /etc/sssd/sssd.conf
         chown root:root /etc/sssd/sssd.conf 2>/dev/null || true
         id _sssd >/dev/null 2>&1 && chown -R _sssd:_sssd /var/lib/sss /var/log/sssd 2>/dev/null || true
-        hist "nano /etc/sssd/sssd.conf"
 
         if [ -f /etc/nsswitch.conf ]; then
             sed -i -E '/^(passwd|group|shadow):/s/[[:space:]]+winbind//g' /etc/nsswitch.conf
@@ -576,13 +600,12 @@ EOF
         fi
         [ -f /etc/pam.d/system-auth-sss ] && ln -sf system-auth-sss /etc/pam.d/system-auth
         [ -f /etc/pam.d/system-auth-use_first_pass-sss ] && ln -sf system-auth-use_first_pass-sss /etc/pam.d/system-auth-use_first_pass
-        command -v control >/dev/null 2>&1 && control pam_mkhomedir enabled >/dev/null 2>&1 || true
 
         systemctl enable --now sssd >/dev/null 2>&1 || true
         systemctl restart sssd >/dev/null 2>&1 || true
 
         local w=0
-        while [ "$w" -lt 8 ]; do
+        while [ "$w" -lt 6 ]; do
             if systemctl is-active --quiet sssd 2>/dev/null \
                 && id "$sample_user" >/dev/null 2>&1 \
                 && [ "$(su - "$sample_user" -c 'whoami' 2>/dev/null || true)" = "$sample_user" ]; then
@@ -593,13 +616,10 @@ EOF
             sleep 1; w=$((w + 1))
         done
 
-        # 3. Уровень 2: полный фолбэк на Winbind (NSS + ВСЕ PAM-симлинки system-auth* -> winbind!)
-        warn "SSSD не запустился — переключаю NSS и ВСЕ PAM-профили на Samba Winbind (RID)..."
+        # 3. Уровень 2: полный фолбэк на Samba Winbind (NSS + перезаписанный чистый PAM)
+        warn "SSSD не запустился — переключаю NSS и PAM на чистый Samba Winbind (RID)..."
         systemctl disable --now sssd >/dev/null 2>&1 || true
-        local pkg
-        for pkg in samba-winbind samba-winbind-clients pam_winbind; do
-            apt-get install -y "$pkg" >/dev/null 2>&1 || true
-        done
+        apt-get install -y samba-winbind samba-winbind-clients >/dev/null 2>&1 || true
 
         mkdir -p /etc/samba
         cat > /etc/samba/smb.conf <<EOF
@@ -628,7 +648,7 @@ EOF
             hist "nano /etc/nsswitch.conf"
         fi
 
-        switch_pam_to_winbind
+        switch_pam_to_winbind || { set_ctx "$prev_ctx"; return 1; }
 
         systemctl enable --now winbind >/dev/null 2>&1 || true
         systemctl restart winbind >/dev/null 2>&1 || true
@@ -639,7 +659,7 @@ EOF
             if systemctl is-active --quiet winbind 2>/dev/null \
                 && id "$sample_user" >/dev/null 2>&1 \
                 && [ "$(su - "$sample_user" -c 'whoami' 2>/dev/null || true)" = "$sample_user" ]; then
-                log "Winbind + PAM активны! Пользователь '${sample_user}' успешно резолвится и логинится:"
+                log "Winbind + чистый PAM работают! Вход 'su - ${sample_user}' и графический логин готовы:"
                 id "$sample_user"
                 set_ctx "$prev_ctx"; return 0
             fi
@@ -649,7 +669,8 @@ EOF
         err "Проверка входа 'su - ${sample_user}' не прошла. Диагностика:"
         id "$sample_user" 2>&1 || true
         su - "$sample_user" -c 'whoami' 2>&1 || true
-        ls -la /etc/pam.d/system-auth /etc/pam.d/system-auth-use_first_pass 2>&1 || true
+        wbinfo -t 2>&1 || true
+        journalctl -n 12 --no-pager 2>/dev/null | grep -iE 'pam|winbind|su' || true
         set_ctx "$prev_ctx"
         return 1
     }
@@ -1039,8 +1060,8 @@ EOF
             BR-RTR) echo "  • SSH (${USER_BR_RTR}:22) + DNS -> ${HQ_SRV_IP} + Chrony -> ${ISP_NTP_IP} + DNAT ${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT}/${SSH_PORT_BR_SRV} -> ${BR_SRV_IP}" ;;
             HQ-SRV) echo "  • SSH (${USER_HQ_SRV}:${SSH_PORT_HQ_SRV}) + DNS SRV + RAID ${RAID_DEV} (${RAID_LEVEL}/${RAID_FS}->${RAID_MOUNT}) + NFS (${NFS_EXPORT_DIR}->${HQ_CLI_NET}) + Chrony + Web (${WEB_DB_NAME}/${WEB_DB_USER})" ;;
             BR-SRV) echo "  • SSH (${USER_BR_SRV}:${SSH_PORT_BR_SRV}) + Samba DC (${DOMAIN}, ${HQ_GROUP}, ${HQ_USER_PREFIX}${HQ_USER_START}..$((HQ_USER_START+HQ_USER_COUNT-1))) + Chrony + Docker (${DOCKER_PROJECT}:${DOCKER_PORT}) + Ansible (4 узла)" ;;
-            HQ-CLI) echo "  • SSH (${USER_HQ_CLI}:${SSH_PORT_HQ_CLI}) + Chrony + NFS (${CLI_NFS_MOUNT} + nfs://) + ${BROWSER_PKG} + Домен ${DOMAIN} (SSSD/Winbind+PAM) + Sudoers (${SUDO_CMDS})" ;;
-            HQ-CLI-SUDO) echo "  • Восстановление SSSD/Winbind+PAM + Sudoers для '${HQ_GROUP}' (${SUDO_CMDS}) + Памятка" ;;
+            HQ-CLI) echo "  • SSH (${USER_HQ_CLI}:${SSH_PORT_HQ_CLI}) + Chrony + NFS (${CLI_NFS_MOUNT} + nfs://) + ${BROWSER_PKG} + Домен ${DOMAIN} (SSSD/Winbind + чистый PAM) + Sudoers (${SUDO_CMDS})" ;;
+            HQ-CLI-SUDO) echo "  • Восстановление SSSD/Winbind + чистый PAM + Sudoers для '${HQ_GROUP}' (${SUDO_CMDS}) + Памятка" ;;
         esac
         hint "Enter принимает значение в [скобках]."; echo ""
     }
@@ -1552,6 +1573,8 @@ PYEOF
                 while [ "$idx" -le "$end_i" ]; do
                     un="${HQ_USER_PREFIX}${idx}"
                     samba-tool user show "$un" >/dev/null 2>&1 || { samba-tool user create "$un" "$HQ_USER_PASS" || err "Не создан $un"; hist "samba-tool user create $un"; }
+                    samba-tool user enable "$un" >/dev/null 2>&1 || true
+                    samba-tool user setexpiry "$un" --noexpiry >/dev/null 2>&1 || true
                     samba-tool group addmembers "$HQ_GROUP" "$un" >/dev/null 2>&1 || true
                     idx=$((idx+1))
                 done
@@ -2105,7 +2128,7 @@ EOF
                 (systemctl is-active --quiet sssd 2>/dev/null && _ok "Служба sssd активна") || (systemctl is-active --quiet winbind 2>/dev/null && _ok "Служба winbind активна") || _fail "Нет активной службы SSSD/Winbind"
                 local tu="${HQ_USER_PREFIX}${HQ_USER_START}"
                 id "$tu" >/dev/null 2>&1 && _ok "Доменный юзер '$tu' виден ($(id -u "$tu"))" || _fail "Юзер '$tu' не найден"
-                [ "$(su - "$tu" -c 'whoami' 2>/dev/null || true)" = "$tu" ] && _ok "Вход PAM 'su - $tu' OK" || _fail "Вход PAM 'su - $tu' FAIL (проверьте /etc/pam.d/system-auth*)"
+                [ "$(su - "$tu" -c 'whoami' 2>/dev/null || true)" = "$tu" ] && _ok "Вход PAM 'su - $tu' OK" || _fail "Вход PAM 'su - $tu' FAIL"
                 [ -f /etc/sudoers.d/hq_restricted ] && visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1 && _ok "Sudoers валиден" || _fail "Sudoers не настроен"
                 curl -fsS -m 3 "http://hq-srv.${DOMAIN}:${WEB_PORT}" >/dev/null 2>&1 && _ok "http://hq-srv.${DOMAIN} OK" || _fail "http://hq-srv.${DOMAIN} FAIL"
                 curl -fsS -m 3 "http://br-srv.${DOMAIN}:${DOCKER_PORT}" >/dev/null 2>&1 && _ok "http://br-srv.${DOMAIN}:${DOCKER_PORT} OK" || _fail "http://br-srv.${DOMAIN}:${DOCKER_PORT} FAIL"
