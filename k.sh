@@ -565,53 +565,109 @@ EOF
         hist "nano /etc/resolv.conf"
     }
 
-    # --- Отключение назойливого попапа Kerberos 'Новый билет' на рабочем столе ---
+    # --- Полное отключение окна Kerberos 'Новый билет' (krb5-ticket-watcher + krb5-auth-dialog) ---
     disable_krb5_popup() {
         local f
-        for f in /etc/xdg/autostart/krb5-auth-dialog.desktop /usr/share/autostart/krb5-auth-dialog.desktop; do
+        for f in /etc/xdg/autostart/*krb5*.desktop /usr/share/autostart/*krb5*.desktop /home/*/.config/autostart/*krb5*.desktop; do
             if [ -f "$f" ]; then
                 grep -q '^Hidden=true' "$f" || echo "Hidden=true" >> "$f"
-                info "Отключён автозапуск окна 'Новый билет' ($f)."
+                info "Отключён автозапуск: $f"
             fi
         done
-        killall krb5-auth-dialog 2>/dev/null || true
+        killall krb5-ticket-watcher krb5-auth-dialog 2>/dev/null || true
+        # Если установлен пакет krb5-ticket-watcher, удаляем именно GUI-апплет (сам Kerberos и PAM не затрагиваются)
+        if rpm -q krb5-ticket-watcher >/dev/null 2>&1; then
+            apt-get remove -y krb5-ticket-watcher >/dev/null 2>&1 || true
+            info "Удалён GUI-апплет krb5-ticket-watcher (окно 'Новый билет' больше не появится)."
+        fi
     }
 
-    # --- Починка и запуск SSSD для коротких доменных имён (hquser1..5) ---
-    ensure_sssd_ready() {
+    # --- Умный запуск доменного демона на HQ-CLI (учитывает winbind vs sssd в nsswitch.conf) ---
+    ensure_ad_daemon_ready() {
         local sample_user="${1:-${HQ_USER_PREFIX}${HQ_USER_START}}"
         local prev_ctx="$LOG_CTX"
-        set_ctx "${prev_ctx}:SSSD"
+        set_ctx "${prev_ctx}:AD-AUTH"
 
-        systemctl disable --now winbind >/dev/null 2>&1 || true
+        local nss_passwd=""
+        nss_passwd="$(grep '^passwd:' /etc/nsswitch.conf 2>/dev/null || true)"
 
-        if [ -f /etc/sssd/sssd.conf ]; then
-            if grep -Eq '^[[:space:]]*use_fully_qualified_names' /etc/sssd/sssd.conf; then
-                sed -i -E 's/^[[:space:]]*use_fully_qualified_names.*/use_fully_qualified_names = False/' /etc/sssd/sssd.conf
-            else
-                if grep -Eq "^\[domain/" /etc/sssd/sssd.conf; then
-                    sed -i "/^\[domain\//a use_fully_qualified_names = False" /etc/sssd/sssd.conf
+        if grep -q 'winbind' <<< "$nss_passwd"; then
+            info "В /etc/nsswitch.conf активен механизм winbind — запускаю winbind и отключаю sssd."
+            systemctl disable --now sssd >/dev/null 2>&1 || true
+
+            # Гарантируем короткие имена пользователей без префикса домена
+            if [ -f /etc/samba/smb.conf ]; then
+                if ! grep -Eq '^[[:space:]]*winbind use default domain' /etc/samba/smb.conf; then
+                    sed -i '/\[global\]/a \   winbind use default domain = yes' /etc/samba/smb.conf 2>/dev/null || true
                 else
-                    echo "use_fully_qualified_names = False" >> /etc/sssd/sssd.conf
+                    sed -i -E 's/^[[:space:]]*winbind use default domain.*/   winbind use default domain = yes/' /etc/samba/smb.conf 2>/dev/null || true
+                fi
+                hist "nano /etc/samba/smb.conf"
+            fi
+
+            systemctl enable --now winbind >/dev/null 2>&1 || true
+            systemctl restart winbind >/dev/null 2>&1 || true
+            hist "systemctl enable --now winbind && systemctl restart winbind"
+        else
+            info "В /etc/nsswitch.conf активен механизм sssd — проверяю/создаю /etc/sssd/sssd.conf."
+            systemctl disable --now winbind >/dev/null 2>&1 || true
+
+            # Если конфиг отсутствует или без секции нашего домена — пишем рабочий шаблон (убирает status=3)
+            if [ ! -s /etc/sssd/sssd.conf ] || ! grep -q "\[domain/${DOMAIN}\]" /etc/sssd/sssd.conf 2>/dev/null; then
+                mkdir -p /etc/sssd
+                cat > /etc/sssd/sssd.conf <<EOF
+[sssd]
+domains = ${DOMAIN}
+config_file_version = 2
+services = nss, pam
+
+[domain/${DOMAIN}]
+ad_domain = ${DOMAIN}
+krb5_realm = ${AD_REALM}
+cache_credentials = True
+id_provider = ad
+krb5_store_password_if_offline = True
+default_shell = /bin/bash
+ldap_id_mapping = True
+use_fully_qualified_names = False
+fallback_homedir = /home/%u
+access_provider = ad
+ad_gpo_access_control = permissive
+EOF
+            else
+                if grep -Eq '^[[:space:]]*use_fully_qualified_names' /etc/sssd/sssd.conf; then
+                    sed -i -E 's/^[[:space:]]*use_fully_qualified_names.*/use_fully_qualified_names = False/' /etc/sssd/sssd.conf
+                else
+                    sed -i "/^\[domain\//a use_fully_qualified_names = False" /etc/sssd/sssd.conf
+                fi
+                if ! grep -Eq '^[[:space:]]*ad_gpo_access_control' /etc/sssd/sssd.conf; then
+                    sed -i "/^\[domain\//a ad_gpo_access_control = permissive" /etc/sssd/sssd.conf
                 fi
             fi
+
             chmod 600 /etc/sssd/sssd.conf
             chown root:root /etc/sssd/sssd.conf 2>/dev/null || true
             hist "nano /etc/sssd/sssd.conf"
+
+            # Гарантируем наличие sss в nsswitch.conf
+            if [ -f /etc/nsswitch.conf ]; then
+                grep -q '^passwd:.*sss' /etc/nsswitch.conf || sed -i -E 's/^(passwd:.*)/\1 sss/' /etc/nsswitch.conf
+                grep -q '^group:.*sss' /etc/nsswitch.conf  || sed -i -E 's/^(group:.*)/\1 sss/' /etc/nsswitch.conf
+            fi
+
+            systemctl stop sssd 2>/dev/null || true
+            command rm -rf /var/lib/sss/db/* 2>/dev/null || true
+            systemctl enable --now sssd >/dev/null 2>&1 || true
+            systemctl restart sssd >/dev/null 2>&1 || true
+            hist "systemctl enable --now sssd && systemctl restart sssd"
         fi
 
-        # Сброс кэша SSSD и перезапуск службы
-        systemctl stop sssd 2>/dev/null || true
-        command rm -rf /var/lib/sss/db/* 2>/dev/null || true
-        systemctl enable --now sssd >/dev/null 2>&1 || true
-        systemctl restart sssd >/dev/null 2>&1 || true
-        hist "systemctl enable --now sssd && systemctl restart sssd"
-
+        # Проверяем, что выбранный демон реально активен и резолвит hquser1
         local w=0
-        while [ "$w" -lt 8 ]; do
-            if systemctl is-active --quiet sssd 2>/dev/null; then
+        while [ "$w" -lt 10 ]; do
+            if (systemctl is-active --quiet sssd 2>/dev/null || systemctl is-active --quiet winbind 2>/dev/null); then
                 if id "$sample_user" >/dev/null 2>&1 || id "${sample_user}@${DOMAIN}" >/dev/null 2>&1; then
-                    log "SSSD активен, доменный пользователь '${sample_user}' виден в системе."
+                    log "Доменная служба активна, пользователь '${sample_user}' успешно виден (id OK)."
                     set_ctx "$prev_ctx"
                     return 0
                 fi
@@ -620,13 +676,13 @@ EOF
             w=$((w + 1))
         done
 
-        if systemctl is-active --quiet sssd 2>/dev/null; then
-            warn "SSSD запущен, но '${sample_user}' пока не виден (обычно начинает работать сразу после перезагрузки HQ-CLI)."
+        if systemctl is-active --quiet sssd 2>/dev/null || systemctl is-active --quiet winbind 2>/dev/null; then
+            warn "Служба запущена, но '${sample_user}' пока не виден (проверьте после перезагрузки HQ-CLI)."
             set_ctx "$prev_ctx"
             return 2
         else
-            err "Служба sssd.service не запустилась! Диагностика:"
-            systemctl status sssd --no-pager -l 2>/dev/null | head -n 15 || true
+            err "Ни sssd, ни winbind не смогли запуститься!"
+            systemctl status sssd winbind --no-pager -l 2>/dev/null | head -n 20 || true
             set_ctx "$prev_ctx"
             return 1
         fi
@@ -924,7 +980,7 @@ EOF
                     custom_comp=$(ask "Путь к compose-файлу вручную (или Enter для автогенерации из образов)" "")
                     if [ -n "$custom_comp" ] && [ -f "$custom_comp" ]; then
                         ISO_FOUND_COMPOSE="$custom_comp"
-                    elif [ "$(ask_yn "Сгенерировать compose.yaml автоматически с автоанализом кода образа? (д/н)" "д")" = "y" ]; then
+                    elif [ "$(ask_yn "Сгенерировать compose.yaml автоматически с автоанализом образа? (д/н)" "д")" = "y" ]; then
                         ISO_ALLOW_AUTOGEN_COMPOSE=1
                     else
                         critical_fail=1
@@ -1244,7 +1300,7 @@ EOF
                 echo "  • Шаг 1: SSH-доступ (${USER_BR_SRV}, порт ${SSH_PORT_BR_SRV})"
                 echo "  • Шаг 2: Samba DC (${DOMAIN}, группа=${HQ_GROUP}, юзеры=${HQ_USER_PREFIX}${HQ_USER_START}..$((HQ_USER_START+HQ_USER_COUNT-1)) + Samba DNS)"
                 echo "  • Шаг 3: Chrony-клиент -> ${ISP_NTP_IP}"
-                echo "  • Шаг 4: Docker (${DOCKER_PROJECT}, порт=${DOCKER_PORT}, ISO=${ISO_DEV})"
+                echo "  • Шаг 4: Docker (${DOCKER_PROJECT}, порт=${DOCKER_PORT}, автоопределение DB_TYPE и внутреннего порта Uvicorn/8000, ISO=${ISO_DEV})"
                 echo "  • Шаг 5: Ansible (${ANSIBLE_DIR}, 4 узла: hq-srv, hq-cli, hq-rtr, br-rtr)"
                 ;;
             HQ-CLI)
@@ -1252,10 +1308,10 @@ EOF
                 echo "  • Шаг 2: Chrony-клиент -> ${ISP_NTP_IP}"
                 echo "  • Шаг 3: NFS-клиент ${HQ_SRV_IP}:${NFS_EXPORT_DIR} -> ${CLI_NFS_MOUNT} + nfs:// закладка в проводнике"
                 echo "  • Шаг 4: Браузер (${BROWSER_PKG})"
-                echo "  • Шаг 5: Ввод в домен ${DOMAIN}, починка SSSD (короткие имена), отключение 'Новый билет' + sudoers (${SUDO_CMDS})"
+                echo "  • Шаг 5: Ввод в домен ${DOMAIN}, умный запуск winbind/sssd, удаление попапа 'Новый билет' + sudoers (${SUDO_CMDS})"
                 ;;
             HQ-CLI-SUDO)
-                echo "  • Починка SSSD + настройка /etc/sudoers.d/hq_restricted для группы ${HQ_GROUP}: ${SUDO_CMDS}"
+                echo "  • Проверка winbind/sssd + настройка /etc/sudoers.d/hq_restricted для группы ${HQ_GROUP}: ${SUDO_CMDS}"
                 ;;
         esac
         hint "Нажатие Enter принимает значение по умолчанию в [скобках]."
@@ -1921,7 +1977,6 @@ PYEOF
                 fi
             else
                 info "Контроллер домена уже развёрнут — провижининг пропущен"
-                # Проверяем, что порт 53 не занят чужой службой, и гарантируем запуск Samba + форвардер
                 if [ -f /etc/samba/smb.conf ]; then
                     if grep -Eq '^[[:space:]]*dns forwarder' /etc/samba/smb.conf; then
                         sed -i -E "s/^[[:space:]]*dns forwarder.*/\tdns forwarder = ${HQ_SRV_IP}/" /etc/samba/smb.conf
@@ -1968,7 +2023,6 @@ PYEOF
                     idx=$((idx + 1))
                 done
 
-                # Резолвинг на BR-SRV: 127.0.0.1 (Samba DNS) с резервом HQ-SRV + запись hq-srv
                 apply_etcnet_dns "127.0.0.1" "$HQ_SRV_IP" ""
                 if ! host -t A "hq-srv.${DOMAIN}" 127.0.0.1 >/dev/null 2>&1; then
                     samba-tool dns add 127.0.0.1 "$DOMAIN" hq-srv A "$HQ_SRV_IP" -U "${AD_ADMIN_USER}%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
@@ -2000,7 +2054,7 @@ PYEOF
             setup_chrony_client "$ISP_NTP_IP" && st_chrony="yes" || st_chrony="no"
         fi
 
-        # 5.3 Docker (оригинальный compose.yaml + умная автогенерация с чтением db.py/settings для DB_TYPE)
+        # 5.3 Docker (автоопределение DB_TYPE + внутреннего порта Uvicorn/8000 + автокоррекция порта по логам)
         set_ctx "BR-SRV:DOCKER"
         if [ "$(ask_yn "Развернуть Docker-приложение из Additional.iso (Задание 6)? (д/н)" "д")" = "y" ]; then
             st_docker="no"
@@ -2058,10 +2112,21 @@ PYEOF
                         docker images
                         img_site=$(ask "Образ веб-приложения" "${img_site:-site:latest}")
 
-                        # Инспектируем образ и код настроек внутри контейнера (в т.ч. DB_TYPE)
+                        # Инспектируем образ: ExposedPorts, Cmd, db.py / settings.py
                         local site_meta="" internal_port="80" app_cfg_dump="" det_db_type="mariadb"
                         site_meta="$(docker image inspect "$img_site" --format 'PORTS={{json .Config.ExposedPorts}} ENV={{json .Config.Env}} CMD={{json .Config.Cmd}}' 2>/dev/null || true)"
                         [ -n "$site_meta" ] && info "Метаданные $img_site: $site_meta"
+
+                        # Автодетект внутреннего порта из ExposedPorts, Cmd (uvicorn -> 8000) и кода приложения
+                        local det_port=""
+                        det_port="$(docker image inspect "$img_site" --format '{{range $k,$v := .Config.ExposedPorts}}{{$k}} {{end}}' 2>/dev/null | awk '{sub(/\/.*/,"",$1); print $1}' || true)"
+                        if [[ "$det_port" =~ ^[0-9]+$ ]]; then
+                            internal_port="$det_port"
+                        elif grep -qi 'uvicorn\|fastapi\|8000' <<< "$site_meta"; then
+                            internal_port="8000"
+                        elif grep -qi 'flask\|5000' <<< "$site_meta"; then
+                            internal_port="5000"
+                        fi
 
                         app_cfg_dump="$(docker run --rm --entrypoint sh "$img_site" -c '
                             for p in /app/app/core/config/db.py /app/app/core/config/settings.py /app/config.py /app/.env.example; do
@@ -2070,25 +2135,25 @@ PYEOF
                         ' 2>/dev/null || true)"
                         if [ -n "$app_cfg_dump" ]; then
                             info "Найденная конфигурация БД внутри $img_site:"
-                            printf '%s\n' "$app_cfg_dump" | grep -E '===|DB_|DATABASE|mysql|mariadb|postgres|sqlite' | head -n 25 || true
-                            if grep -qi '"mariadb"\|'\''mariadb'\''' <<< "$app_cfg_dump"; then
-                                det_db_type="mariadb"
-                            elif grep -qi '"mysql"\|'\''mysql'\''' <<< "$app_cfg_dump"; then
-                                det_db_type="mysql"
-                            elif grep -qi '"postgresql"\|'\''postgresql'\''' <<< "$app_cfg_dump"; then
+                            printf '%s\n' "$app_cfg_dump" | grep -E '===|DB_|DATABASE|PORT|mysql|mariadb|postgres|sqlite|uvicorn' | head -n 25 || true
+                            if grep -qi '"postgresql"\|'\''postgresql'\''' <<< "$app_cfg_dump"; then
                                 det_db_type="postgresql"
                             elif grep -qi '"postgres"\|'\''postgres'\''' <<< "$app_cfg_dump"; then
                                 det_db_type="postgres"
+                            elif grep -qi '"mariadb"\|'\''mariadb'\''' <<< "$app_cfg_dump"; then
+                                det_db_type="mariadb"
+                            elif grep -qi '"mysql"\|'\''mysql'\''' <<< "$app_cfg_dump"; then
+                                det_db_type="mysql"
+                            fi
+                            if [ "$internal_port" = "80" ] && grep -q '8000' <<< "$app_cfg_dump"; then
+                                internal_port="8000"
                             fi
                         fi
 
-                        local det_port
-                        det_port="$(docker image inspect "$img_site" --format '{{range $k,$v := .Config.ExposedPorts}}{{$k}} {{end}}' 2>/dev/null | awk '{sub(/\/.*/,"",$1); print $1}' || true)"
-                        [[ "$det_port" =~ ^[0-9]+$ ]] && internal_port="$det_port"
-                        internal_port=$(ask_port "Внутренний порт контейнера $img_site" "$internal_port")
+                        internal_port=$(ask_port "Внутренний порт контейнера $img_site (для Python/Uvicorn обычно 8000)" "$internal_port")
 
                         local d_db_type d_db_name d_db_user d_db_pass d_db_port
-                        d_db_type=$(ask "Значение DB_TYPE для $img_site (mariadb / mysql / postgresql / postgres)" "$det_db_type")
+                        d_db_type=$(ask "Значение DB_TYPE для $img_site (postgresql / postgres / mariadb / mysql)" "$det_db_type")
                         if [[ "${d_db_type,,}" == *postgres* ]]; then
                             d_db_port="5432"
                             if [ "${#loaded_imgs[@]}" -gt 0 ]; then
@@ -2237,7 +2302,7 @@ EOF
 
                 if [ "$d_ok" -eq 1 ]; then
                     if ! grep -Eq "[\"']?${DOCKER_PORT}:[0-9]+[\"']?" "${DOCKER_DIR}/compose.yaml"; then
-                        warn "В compose.yaml не найден порт ${DOCKER_PORT}:"
+                        warn "В compose.yaml не найден внешний порт ${DOCKER_PORT}:"
                         grep -n -A 2 'ports:' "${DOCKER_DIR}/compose.yaml" || true
                         if [ "$(ask_yn "Заменить первый внешний порт в compose.yaml на ${DOCKER_PORT}? (д/н)" "н")" = "y" ]; then
                             sed -i -E "0,/([\"']?)[0-9]+:([0-9]+)([\"']?)/s//\1${DOCKER_PORT}:\2\3/" "${DOCKER_DIR}/compose.yaml"
@@ -2258,6 +2323,19 @@ EOF
                             sleep 2
                             wait_s=$((wait_s + 2))
                         done
+
+                        # Если контейнеры Up, но curl не ответил — ищем реальный порт Uvicorn/Gunicorn в логах и правим compose.yaml
+                        if [ "$ps_ok" -eq 1 ] && [ "$curl_ok" -eq 0 ]; then
+                            local log_port=""
+                            log_port="$(cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" logs --tail 40 2>/dev/null | grep -oE 'http://0\.0\.0\.0:[0-9]+' | tail -n 1 | awk -F':' '{print $NF}' || true)"
+                            if [ -n "$log_port" ] && validate_port "$log_port" && ! grep -q "${DOCKER_PORT}:${log_port}" "${DOCKER_DIR}/compose.yaml"; then
+                                warn "В логах обнаружен реальный порт приложения: ${log_port}. Автоматически обновляю проброс на ${DOCKER_PORT}:${log_port}..."
+                                sed -i -E "s/([\"']?${DOCKER_PORT}):[0-9]+([\"']?)/\1:${log_port}\2/g" "${DOCKER_DIR}/compose.yaml"
+                                (cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" up -d --force-recreate) >/dev/null 2>&1 || true
+                                sleep 4
+                                curl -fsS -m 3 "http://127.0.0.1:${DOCKER_PORT}" >/dev/null 2>&1 && curl_ok=1 || curl_ok=0
+                            fi
+                        fi
 
                         (cd "$DOCKER_DIR" && docker compose -f compose.yaml -p "$DOCKER_PROJECT" ps)
                         if [ "$ps_ok" -eq 1 ] && [ "$curl_ok" -eq 1 ]; then
@@ -2422,7 +2500,7 @@ EOF
         print_summary "BR-SRV" "SSH=${st_ssh}" "Samba=${st_samba}" "chrony=${st_chrony}" "docker=${st_docker}" "ansible=${st_ansible}"
     }
 
-    # --- 6. Sudoers на HQ-CLI (с предварительным восстановлением SSSD) ---
+    # --- 6. Sudoers на HQ-CLI (с восстановлением winbind/sssd и удалением попапа 'Новый билет') ---
     setup_hq_cli_sudo() {
         local standalone="${1:-1}"
         set_ctx "HQ-CLI:SUDO"
@@ -2434,9 +2512,8 @@ EOF
         SUDO_CMDS=$(ask "Разрешённые команды через запятую" "$SUDO_CMDS")
         SUDO_NOPASSWD=$(ask_yn "Разрешить запуск без пароля (NOPASSWD)? (д/н)" "$SUDO_NOPASSWD")
 
-        # Если SSSD упал или не резолвит короткие имена — чиним перед поиском GID
-        if ! systemctl is-active --quiet sssd 2>/dev/null || ! id "$sample_user" >/dev/null 2>&1; then
-            ensure_sssd_ready "$sample_user" || true
+        if ! id "$sample_user" >/dev/null 2>&1 && ! id "${sample_user}@${DOMAIN}" >/dev/null 2>&1; then
+            ensure_ad_daemon_ready "$sample_user" || true
         fi
         disable_krb5_popup
 
@@ -2593,13 +2670,14 @@ EOF
                 || command -v "$BROWSER_PKG" >/dev/null 2>&1 \
                 || command -v yandex-browser-stable >/dev/null 2>&1; then
                 log "Браузер '$BROWSER_PKG' установлен и подтверждён"
+                hint "Адреса сайтов для проверки в Модуле 2: http://hq-srv и http://br-srv:8080 (web/docker.au-team.irpo появятся в Модуле 3)."
                 st_browser="yes"
             else
                 err "Браузер '$BROWSER_PKG' не обнаружен после установки"
             fi
         fi
 
-        # 7.4 Ввод в домен AD + рабочий DNS + чистый SSSD + отключение попапа 'Новый билет'
+        # 7.4 Ввод в домен AD + умный winbind/sssd + полное удаление попапа 'Новый билет'
         set_ctx "HQ-CLI:AD"
         if [ "$(ask_yn "Ввести HQ-CLI в домен $DOMAIN (Задание 1)? (д/н)" "д")" = "y" ]; then
             st_ad="no"
@@ -2611,7 +2689,7 @@ EOF
 
             chronyc makestep >/dev/null 2>&1 || true
 
-            # Выбираем DNS-сервер, который реально отвечает на SRV-запросы (приоритет HQ-SRV, затем BR-SRV)
+            # Выбираем DNS-сервер, который реально отвечает на SRV-запросы
             local chosen_dns="$HQ_SRV_IP" backup_dns="$BR_SRV_IP"
             if command -v host >/dev/null 2>&1; then
                 if host -t SRV "_ldap._tcp.${DOMAIN}" "$HQ_SRV_IP" >/dev/null 2>&1; then
@@ -2653,6 +2731,7 @@ EOF
    realm = ${AD_REALM}
    security = ads
    kerberos method = secrets and keytab
+   winbind use default domain = yes
 EOF
                         hist "nano /etc/samba/smb.conf"
                         net ads join -U "${AD_ADMIN_USER}%${AD_ADMIN_PASS}" -S "${DC_SHORT}.${DOMAIN}" || true
@@ -2667,7 +2746,7 @@ EOF
                     fi
                 fi
 
-                ensure_sssd_ready "${HQ_USER_PREFIX}${HQ_USER_START}" || true
+                ensure_ad_daemon_ready "${HQ_USER_PREFIX}${HQ_USER_START}" || true
                 disable_krb5_popup
             fi
 
@@ -2879,11 +2958,19 @@ EOF
                 (rpm -q "$BROWSER_PKG" >/dev/null 2>&1 || rpm -q yandex-browser-stable >/dev/null 2>&1 || command -v "$BROWSER_PKG" >/dev/null 2>&1) \
                     && _chk_ok "Браузер '$BROWSER_PKG' установлен" || _chk_fail "Браузер не установлен"
                 net ads testjoin >/dev/null 2>&1 && _chk_ok "Домен AD: Join is OK" || _chk_fail "Домен AD: testjoin FAIL"
-                systemctl is-active --quiet sssd 2>/dev/null && _chk_ok "Служба sssd активна" || _chk_fail "Служба sssd НЕ запущена"
+
+                if systemctl is-active --quiet sssd 2>/dev/null; then
+                    _chk_ok "Доменная служба sssd активна"
+                elif systemctl is-active --quiet winbind 2>/dev/null; then
+                    _chk_ok "Доменная служба winbind активна"
+                else
+                    _chk_fail "Ни sssd, ни winbind не запущены"
+                fi
+
                 local test_dom_u="${HQ_USER_PREFIX}${HQ_USER_START}"
                 (id "$test_dom_u" >/dev/null 2>&1 || id "${test_dom_u}@${DOMAIN}" >/dev/null 2>&1) \
                     && _chk_ok "Доменный пользователь '$test_dom_u' резолвится (id OK)" \
-                    || _chk_fail "Доменный пользователь '$test_dom_u' не найден (проверьте sssd и ребут)"
+                    || _chk_fail "Доменный пользователь '$test_dom_u' не найден (проверьте winbind/sssd и ребут)"
                 ([ -f /etc/sudoers.d/hq_restricted ] && visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1) \
                     && _chk_ok "Sudoers (/etc/sudoers.d/hq_restricted) валиден" || _chk_fail "Sudoers не настроен"
                 ;;
