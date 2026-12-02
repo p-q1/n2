@@ -46,6 +46,8 @@ mod2_main() {
     local HQ_RTR_EXT_IP="172.16.1.2"
     local BR_RTR_EXT_IF="ens19"
     local BR_RTR_EXT_IP="172.16.2.2"
+    local HQ_RTR_DNAT_WEB_PORT="8080"
+    local BR_RTR_DNAT_DOCKER_PORT="8080"
 
     local HQ_SRV_IP="192.168.100.2"
     local BR_SRV_IP="192.168.0.2"
@@ -132,34 +134,36 @@ mod2_main() {
     print_client_cheatsheet() {
         local idx_end=$((HQ_USER_START + HQ_USER_COUNT - 1))
         printf '\033[1;36m=== ПАМЯТКА ДЛЯ КЛИЕНТА (HQ-CLI): САЙТЫ И УЧЁТНЫЕ ЗАПИСИ ===\033[0m\n'
-        echo "  [1. Сайты и ресурсы Модуля 2 — работают СЕЙЧАС]"
-        echo "    * Сайт HQ-SRV (Apache+MariaDB):"
-        echo "        - Домен:  http://hq-srv.${DOMAIN}  |  http://hq-srv"
-        echo "        - IP:     http://${HQ_SRV_IP}:${WEB_PORT}  |  DNAT (HQ-RTR): http://${HQ_RTR_EXT_IP}:8080"
+        echo "  [1. Сайты и ресурсы (IP + домены)]"
+        echo "    * Сайт HQ-SRV (Apache + MariaDB):"
+        echo "        - Домен напрямую:  http://hq-srv.${DOMAIN}  |  http://hq-srv"
+        echo "        - Домен (ISP):     http://web.${DOMAIN}  (при включённом Nginx на ISP)"
+        echo "        - IP напрямую:     http://${HQ_SRV_IP}:${WEB_PORT}"
+        echo "        - IP через DNAT:   http://${HQ_RTR_EXT_IP}:${HQ_RTR_DNAT_WEB_PORT}"
         echo "    * Docker testapp (BR-SRV):"
-        echo "        - Домен:  http://br-srv.${DOMAIN}:${DOCKER_PORT}  |  http://br-srv:${DOCKER_PORT}"
-        echo "        - IP:     http://${BR_SRV_IP}:${DOCKER_PORT}  |  DNAT (BR-RTR): http://${BR_RTR_EXT_IP}:${DOCKER_PORT}"
+        echo "        - Домен напрямую:  http://br-srv.${DOMAIN}:${DOCKER_PORT}  |  http://br-srv:${DOCKER_PORT}"
+        echo "        - Домен (ISP):     http://docker.${DOMAIN}  (при включённом Nginx на ISP)"
+        echo "        - IP напрямую:     http://${BR_SRV_IP}:${DOCKER_PORT}"
+        echo "        - IP через DNAT:   http://${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT}"
         echo "    * NFS-шара (HQ-SRV):"
-        echo "        - Сеть:   nfs://hq-srv.${DOMAIN}${NFS_EXPORT_DIR}  |  nfs://${HQ_SRV_IP}${NFS_EXPORT_DIR}"
-        echo "        - Папка:  ${CLI_NFS_MOUNT}"
+        echo "        - Сеть (проводник): nfs://hq-srv.${DOMAIN}${NFS_EXPORT_DIR}  |  nfs://${HQ_SRV_IP}${NFS_EXPORT_DIR}"
+        echo "        - Локальная папка:  ${CLI_NFS_MOUNT}"
+        echo "    * Сервисы Модуля 3 (появятся в Модуле 3):"
+        echo "        - CUPS: http://hq-srv.${DOMAIN}:631  |  CyberBackup: https://hq-srv.${DOMAIN}:9877"
         echo ""
-        echo "  [2. Сайты Модуля 3 — откроются только после настройки Nginx/CUPS/Backup в Модуле 3]"
-        echo "    * Reverse Proxy (ISP):  http(s)://web.${DOMAIN} (логин WEB)  |  http(s)://docker.${DOMAIN}"
-        echo "    * CUPS / CyberBackup:   http://hq-srv.${DOMAIN}:631  |  https://hq-srv.${DOMAIN}:9877"
-        echo ""
-        echo "  [3. Учётные записи на стенде]"
+        echo "  [2. Учётные записи на стенде]"
         echo "    * Локальные HQ-CLI:     root  |  ${USER_HQ_CLI} (используется для Ansible)"
         echo "    * Доменные AD (${AD_REALM}, группа '${HQ_GROUP}'):"
-        echo "        - Логины: ${HQ_USER_PREFIX}${HQ_USER_START} .. ${HQ_USER_PREFIX}${idx_end} (пароль: заданный при создании, по умолчанию P@ssw0rd)"
+        echo "        - Логины: ${HQ_USER_PREFIX}${HQ_USER_START} .. ${HQ_USER_PREFIX}${idx_end} (пароль по умолчанию: P@ssw0rd)"
         echo "        - Sudo:   ${SUDO_CMDS} (NOPASSWD=${SUDO_NOPASSWD})"
-        echo "        - Вход:   из консоли root -> 'su - ${HQ_USER_PREFIX}${HQ_USER_START}' (без -i)"
+        echo "        - Проверка из root: su - ${HQ_USER_PREFIX}${HQ_USER_START} (БЕЗ флага -i)"
         echo "    * Администратор AD:     ${AD_ADMIN_USER}@${AD_REALM}"
-        echo "    * SSH серверов/роутеров:"
+        echo "    * SSH узлов:"
         echo "        - HQ-SRV: ${USER_HQ_SRV}@${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}  |  BR-SRV: ${USER_BR_SRV}@${BR_SRV_IP}:${SSH_PORT_BR_SRV}"
         echo "        - HQ-RTR: ${USER_HQ_RTR}@${HQ_RTR_EXT_IP}:${SSH_PORT_HQ_RTR}  |  BR-RTR: ${USER_BR_RTR}@${BR_RTR_EXT_IP}:${SSH_PORT_BR_RTR}"
         echo "    * Базы данных:"
-        echo "        - HQ-SRV: БД=${WEB_DB_NAME}, пользователь=${WEB_DB_USER}"
-        echo "        - Docker: БД=${DOCKER_DB_NAME}, пользователь=${DOCKER_DB_USER}"
+        echo "        - HQ-SRV: БД=${WEB_DB_NAME}, логин=${WEB_DB_USER}"
+        echo "        - Docker: БД=${DOCKER_DB_NAME}, логин=${DOCKER_DB_USER}"
         echo ""
     }
 
@@ -350,6 +354,8 @@ HQ_RTR_EXT_IF=$(printf '%q' "$HQ_RTR_EXT_IF")
 HQ_RTR_EXT_IP=$(printf '%q' "$HQ_RTR_EXT_IP")
 BR_RTR_EXT_IF=$(printf '%q' "$BR_RTR_EXT_IF")
 BR_RTR_EXT_IP=$(printf '%q' "$BR_RTR_EXT_IP")
+HQ_RTR_DNAT_WEB_PORT=$(printf '%q' "$HQ_RTR_DNAT_WEB_PORT")
+BR_RTR_DNAT_DOCKER_PORT=$(printf '%q' "$BR_RTR_DNAT_DOCKER_PORT")
 HQ_SRV_IP=$(printf '%q' "$HQ_SRV_IP")
 BR_SRV_IP=$(printf '%q' "$BR_SRV_IP")
 HQ_CLI_IP=$(printf '%q' "$HQ_CLI_IP")
@@ -502,9 +508,17 @@ EOF
         case "$DETECTED_ROLE" in
             ISP)
                 SSH_PORT_ISP="$(detect_local_ssh_port)"
-                local isp_hq_ip
+                local isp_hq_ip isp_br_ip
                 isp_hq_ip="$(ip -o -4 addr show dev ens20 scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}' || true)"
-                [ -n "${isp_hq_ip:-}" ] && validate_ip "$isp_hq_ip" && ISP_NTP_IP="$isp_hq_ip"
+                isp_br_ip="$(ip -o -4 addr show dev ens21 scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}' || true)"
+                if [ -n "${isp_hq_ip:-}" ] && validate_ip "$isp_hq_ip"; then
+                    ISP_NTP_IP="$isp_hq_ip"
+                    # Автоподстановка HQ-RTR = +1 от ISP ens20 (например 172.16.1.1 -> 172.16.1.2 или 172.16.30.1 -> 172.16.30.2)
+                    HQ_RTR_EXT_IP="${isp_hq_ip%.*}.$(( ${isp_hq_ip##*.} + 1 ))"
+                fi
+                if [ -n "${isp_br_ip:-}" ] && validate_ip "$isp_br_ip"; then
+                    BR_RTR_EXT_IP="${isp_br_ip%.*}.$(( ${isp_br_ip##*.} + 1 ))"
+                fi
                 ;;
             HQ-RTR)
                 [ -n "${def_if:-}" ] && HQ_RTR_EXT_IF="$def_if"
@@ -537,11 +551,18 @@ EOF
             HQ_CLI_IP="$(resolve_host_ip "hq-cli" "$HQ_CLI_IP")"
 
             if [ "$DETECTED_ROLE" != "HQ-RTR" ] && [ "$DETECTED_ROLE" != "BR-RTR" ]; then
-                local dns_isp=""
+                local dns_isp="" dns_web=""
                 dns_isp="$(getent ahostsv4 "docker.${DOMAIN}" 2>/dev/null | awk '{print $1; exit}')"
-                [ -z "$dns_isp" ] && dns_isp="$(getent ahostsv4 "web.${DOMAIN}" 2>/dev/null | awk '{print $1; exit}')"
+                dns_web="$(getent ahostsv4 "web.${DOMAIN}" 2>/dev/null | awk '{print $1; exit}')"
+                [ -z "$dns_isp" ] && dns_isp="$dns_web"
                 [ -z "$dns_isp" ] && dns_isp="$(getent ahostsv4 "isp.${DOMAIN}" 2>/dev/null | awk '{print $1; exit}')"
-                [ -n "${dns_isp:-}" ] && validate_ip "$dns_isp" && ISP_NTP_IP="$dns_isp"
+                if [ -n "${dns_isp:-}" ] && validate_ip "$dns_isp"; then
+                    ISP_NTP_IP="$dns_isp"
+                    HQ_RTR_EXT_IP="${dns_isp%.*}.$(( ${dns_isp##*.} + 1 ))"
+                fi
+                if [ -n "${dns_web:-}" ] && validate_ip "$dns_web"; then
+                    BR_RTR_EXT_IP="${dns_web%.*}.$(( ${dns_web##*.} + 1 ))"
+                fi
             fi
         fi
 
@@ -618,13 +639,12 @@ EOF
         fi
     }
 
-    # --- Гарантированное восстановление доменной аутентификации (keytab + чистый sssd.conf + nsswitch) ---
+    # --- Гарантированное восстановление доменной аутентификации (keytab + чистый sssd.conf БЕЗ default_domain_suffix) ---
     ensure_ad_daemon_ready() {
         local sample_user="${1:-${HQ_USER_PREFIX}${HQ_USER_START}}"
         local prev_ctx="$LOG_CTX"
         set_ctx "${prev_ctx}:AD-AUTH"
 
-        # Если доменный пользователь уже резолвится и служба жива — ничего не ломаем
         if (systemctl is-active --quiet sssd 2>/dev/null || systemctl is-active --quiet winbind 2>/dev/null) \
             && id "$sample_user" >/dev/null 2>&1; then
             log "Доменная служба активна, пользователь '${sample_user}' резолвится."
@@ -632,14 +652,14 @@ EOF
             return 0
         fi
 
-        # Проверяем наличие /etc/krb5.keytab (без него sssd падает с status=3)
+        # Проверяем наличие /etc/krb5.keytab (необходим для SSSD AD)
         if [ ! -s /etc/krb5.keytab ] && net ads testjoin >/dev/null 2>&1; then
             warn "Файл /etc/krb5.keytab отсутствует или пуст — пересоздаю..."
             net ads keytab create -U "${AD_ADMIN_USER}%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
             hist "net ads keytab create -U ${AD_ADMIN_USER}"
         fi
 
-        # Если система использует winbind — сначала пробуем поднять его штатно
+        # Если nsswitch использует winbind — сначала пробуем штатно поднять winbind
         if grep -q '^passwd:.*winbind' /etc/nsswitch.conf 2>/dev/null; then
             info "Пробую штатный winbind из /etc/nsswitch.conf..."
             systemctl disable --now sssd >/dev/null 2>&1 || true
@@ -662,7 +682,7 @@ EOF
             warn "Winbind не выдал '${sample_user}' — переключаюсь на чистый SSSD."
         fi
 
-        # Чистая проверенная конфигурация SSSD (убирает status=3/NOTIMPLEMENTED и включает короткие имена)
+        # Чистая конфигурация SSSD (БЕЗ конфликтующей директивы default_domain_suffix!)
         systemctl disable --now winbind >/dev/null 2>&1 || true
         mkdir -p /etc/sssd
         [ -f /etc/sssd/sssd.conf ] && command cp -f /etc/sssd/sssd.conf /etc/sssd/sssd.conf.bak
@@ -672,7 +692,6 @@ EOF
 domains = ${DOMAIN}
 config_file_version = 2
 services = nss, pam
-default_domain_suffix = ${DOMAIN}
 
 [domain/${DOMAIN}]
 ad_domain = ${DOMAIN}
@@ -699,14 +718,12 @@ EOF
             hist "sssctl config-check"
         fi
 
-        # Подключаем sss в /etc/nsswitch.conf и убираем конфликтующий winbind
         if [ -f /etc/nsswitch.conf ]; then
             sed -i -E '/^(passwd|group|shadow):/s/[[:space:]]+winbind//g' /etc/nsswitch.conf
             sed -i -E '/^(passwd|group|shadow):/{/sss/!s/$/ sss/}' /etc/nsswitch.conf
             hist "nano /etc/nsswitch.conf"
         fi
 
-        # Включаем автосоздание домашних каталогов доменных пользователей при входе
         if command -v control >/dev/null 2>&1; then
             control pam_mkhomedir enabled >/dev/null 2>&1 || true
         fi
@@ -1192,7 +1209,7 @@ EOF
         fi
     }
 
-    # --- Интерактивный DNAT (защита от дубликатов, конфликтов и спама) ---
+    # --- Интерактивный DNAT (БЕЗ ограничения -i ens19, строго по -d <ext_ip>, защита от спама/дублей) ---
     setup_router_dnat_interactive() {
         local ext_if="$1"
         local ext_ip="$2"
@@ -1202,7 +1219,7 @@ EOF
         local prev_ctx="$LOG_CTX"
         set_ctx "${prev_ctx}:DNAT"
 
-        log "Включение ip_forward и настройка DNAT на $ext_if ($ext_ip)"
+        log "Включение ip_forward и настройка DNAT для IP $ext_ip (доступен с ISP и с HQ-CLI)"
         for f in /etc/net/sysctl.conf /etc/sysctl.conf; do
             if [ -f "$f" ] && grep -q '^[[:space:]]*net\.ipv4\.ip_forward' "$f"; then
                 sed -i -E 's/^[[:space:]]*net\.ipv4\.ip_forward.*/net.ipv4.ip_forward = 1/' "$f"
@@ -1214,7 +1231,7 @@ EOF
         hist "nano /etc/net/sysctl.conf && sysctl -p"
 
         while true; do
-            printf '\n\033[1;36mСписок правил DNAT (%d/%d) на %s (%s):\033[0m\n' "${#rules[@]}" "$max_rules" "$ext_if" "$ext_ip"
+            printf '\n\033[1;36mСписок правил DNAT (%d/%d) для %s:\033[0m\n' "${#rules[@]}" "$max_rules" "$ext_ip"
             local idx=0 r p_r ep_r dip_r dp_r
             if [ "${#rules[@]}" -gt 0 ]; then
                 for r in "${rules[@]}"; do
@@ -1291,11 +1308,15 @@ EOF
         local proto eport dip dport
         for r in "${rules[@]}"; do
             IFS=':' read -r proto eport dip dport <<< "$r"
+            # Чистим старые широкие правила (без -d) и старые правила с жёстким -i $ext_if
             iptables -t nat -D PREROUTING -p "$proto" --dport "$eport" -j DNAT --to-destination "${dip}:${dport}" 2>/dev/null || true
-            if ! iptables -t nat -C PREROUTING -i "$ext_if" -d "$ext_ip" -p "$proto" --dport "$eport" -j DNAT --to-destination "${dip}:${dport}" 2>/dev/null; then
-                iptables -t nat -I PREROUTING 1 -i "$ext_if" -d "$ext_ip" -p "$proto" --dport "$eport" -j DNAT --to-destination "${dip}:${dport}"
+            iptables -t nat -D PREROUTING -i "$ext_if" -d "$ext_ip" -p "$proto" --dport "$eport" -j DNAT --to-destination "${dip}:${dport}" 2>/dev/null || true
+
+            # Ставим точечный DNAT строго на внешний IP роутера (-d $ext_ip) — работает и с ISP, и с HQ-CLI
+            if ! iptables -t nat -C PREROUTING -d "$ext_ip" -p "$proto" --dport "$eport" -j DNAT --to-destination "${dip}:${dport}" 2>/dev/null; then
+                iptables -t nat -I PREROUTING 1 -d "$ext_ip" -p "$proto" --dport "$eport" -j DNAT --to-destination "${dip}:${dport}"
             fi
-            hist "iptables -t nat -I PREROUTING 1 -i $ext_if -d $ext_ip -p $proto --dport $eport -j DNAT --to-destination ${dip}:${dport}"
+            hist "iptables -t nat -I PREROUTING 1 -d $ext_ip -p $proto --dport $eport -j DNAT --to-destination ${dip}:${dport}"
         done
 
         if ! iptables -t nat -C POSTROUTING -o "$ext_if" -j MASQUERADE 2>/dev/null; then
@@ -1311,8 +1332,8 @@ EOF
         local all_ok=0
         for r in "${rules[@]}"; do
             IFS=':' read -r proto eport dip dport <<< "$r"
-            if ! iptables -t nat -C PREROUTING -i "$ext_if" -d "$ext_ip" -p "$proto" --dport "$eport" -j DNAT --to-destination "${dip}:${dport}" 2>/dev/null; then
-                err "Правило DNAT не подтверждено: $ext_if $ext_ip $proto:$eport -> $dip:$dport"
+            if ! iptables -t nat -C PREROUTING -d "$ext_ip" -p "$proto" --dport "$eport" -j DNAT --to-destination "${dip}:${dport}" 2>/dev/null; then
+                err "Правило DNAT не подтверждено: -d $ext_ip $proto:$eport -> $dip:$dport"
                 all_ok=1
             fi
         done
@@ -1330,17 +1351,18 @@ EOF
             ISP)
                 echo "  • Шаг 1: проверка SSH-доступа (${USER_ISP}, порт ${SSH_PORT_ISP})"
                 echo "  • Шаг 2: Chrony NTP-сервер (чистый local stratum ${ISP_STRATUM}, без петли 127.0.0.1)"
+                echo "  • Шаг 3: (опционально) Nginx reverse proxy для web.${DOMAIN} -> ${HQ_RTR_EXT_IP}:${HQ_RTR_DNAT_WEB_PORT} и docker.${DOMAIN} -> ${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT}"
                 ;;
             HQ-RTR)
                 echo "  • Шаг 1: SSH-доступ для Ansible (${USER_HQ_RTR}, порт 22 — без конфликта с DNAT 2027)"
                 echo "  • Шаг 2: DNS -> ${HQ_SRV_IP} в etcnet и resolv.conf"
-                echo "  • Шаг 3: DNAT на ${HQ_RTR_EXT_IF} (${HQ_RTR_EXT_IP}): 8080 -> ${HQ_SRV_IP}:${WEB_PORT}, ${SSH_PORT_HQ_SRV} -> ${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}"
+                echo "  • Шаг 3: DNAT на ${HQ_RTR_EXT_IP} (доступно с ISP и HQ-CLI): ${HQ_RTR_DNAT_WEB_PORT} -> ${HQ_SRV_IP}:${WEB_PORT}, ${SSH_PORT_HQ_SRV} -> ${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}"
                 ;;
             BR-RTR)
                 echo "  • Шаг 1: SSH-доступ для Ansible (${USER_BR_RTR}, порт 22)"
                 echo "  • Шаг 2: DNS -> ${HQ_SRV_IP} в etcnet и resolv.conf"
                 echo "  • Шаг 3: Chrony-клиент -> ${ISP_NTP_IP}"
-                echo "  • Шаг 4: DNAT на ${BR_RTR_EXT_IF} (${BR_RTR_EXT_IP}): ${DOCKER_PORT} -> ${BR_SRV_IP}:${DOCKER_PORT}, ${SSH_PORT_BR_SRV} -> ${BR_SRV_IP}:${SSH_PORT_BR_SRV}"
+                echo "  • Шаг 4: DNAT на ${BR_RTR_EXT_IP} (доступно с ISP и HQ-CLI): ${BR_RTR_DNAT_DOCKER_PORT} -> ${BR_SRV_IP}:${DOCKER_PORT}, ${SSH_PORT_BR_SRV} -> ${BR_SRV_IP}:${SSH_PORT_BR_SRV}"
                 ;;
             HQ-SRV)
                 echo "  • Шаг 1: SSH-доступ для Ansible (${USER_HQ_SRV}, порт ${SSH_PORT_HQ_SRV})"
@@ -1362,7 +1384,7 @@ EOF
                 echo "  • Шаг 2: Chrony-клиент -> ${ISP_NTP_IP}"
                 echo "  • Шаг 3: NFS-клиент ${HQ_SRV_IP}:${NFS_EXPORT_DIR} -> ${CLI_NFS_MOUNT} + nfs:// закладка в проводнике"
                 echo "  • Шаг 4: Браузер (${BROWSER_PKG})"
-                echo "  • Шаг 5: Ввод в домен ${DOMAIN}, чистый SSSD + keytab, удаление попапа 'Новый билет' + sudoers (${SUDO_CMDS}) + памятка"
+                echo "  • Шаг 5: Ввод в домен ${DOMAIN}, чистый SSSD (без default_domain_suffix) + keytab, удаление попапа 'Новый билет' + sudoers (${SUDO_CMDS}) + памятка"
                 ;;
             HQ-CLI-SUDO)
                 echo "  • Проверка/починка SSSD + настройка /etc/sudoers.d/hq_restricted для группы ${HQ_GROUP}: ${SUDO_CMDS} + памятка"
@@ -1372,11 +1394,11 @@ EOF
         echo ""
     }
 
-    # --- 1. ISP ---
+    # --- 1. ISP (Chrony stratum 5 + опциональный Nginx reverse proxy для web/docker.${DOMAIN}) ---
     setup_isp() {
         set_ctx "ISP"
         fix_boot_hang
-        local st_ssh="skip" st_chrony="no"
+        local st_ssh="skip" st_chrony="no" st_nginx="skip"
 
         ensure_local_ssh_access "ISP"
         case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
@@ -1433,9 +1455,74 @@ EOF
             err "Не удалось установить chrony"
         fi
 
+        # Опциональный Nginx Reverse Proxy на ISP (чтобы web.au-team.irpo и docker.au-team.irpo открывались уже сейчас)
+        set_ctx "ISP:NGINX"
+        hint "По экзамену обратный прокси Nginx относится к Модулю 3, но включение здесь откроет доступ по доменам web.${DOMAIN} и docker.${DOMAIN} уже сейчас."
+        if [ "$(ask_yn "Поднять Nginx reverse proxy на ISP для web.${DOMAIN} и docker.${DOMAIN}? (д/н)" "д")" = "y" ]; then
+            st_nginx="no"
+            DOMAIN=$(ask_domain "Домен сайтов" "$DOMAIN")
+            HQ_RTR_EXT_IP=$(ask_ip "Внешний IP HQ-RTR (для web.${DOMAIN})" "$HQ_RTR_EXT_IP")
+            HQ_RTR_DNAT_WEB_PORT=$(ask_port "DNAT-порт веб-сайта на HQ-RTR" "$HQ_RTR_DNAT_WEB_PORT")
+            BR_RTR_EXT_IP=$(ask_ip "Внешний IP BR-RTR (для docker.${DOMAIN})" "$BR_RTR_EXT_IP")
+            BR_RTR_DNAT_DOCKER_PORT=$(ask_port "DNAT-порт Docker на BR-RTR" "$BR_RTR_DNAT_DOCKER_PORT")
+
+            if apt_install nginx; then
+                mkdir -p /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d
+                cat > /etc/nginx/sites-available.d/proxy.conf <<EOF
+server {
+    listen 80;
+    server_name web.${DOMAIN};
+
+    location / {
+        proxy_pass http://${HQ_RTR_EXT_IP}:${HQ_RTR_DNAT_WEB_PORT};
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+
+server {
+    listen 80;
+    server_name docker.${DOMAIN};
+
+    location / {
+        proxy_pass http://${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT};
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+EOF
+                ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/proxy.conf
+                if [ -f /etc/nginx/nginx.conf ] && ! grep -q 'sites-enabled\.d' /etc/nginx/nginx.conf; then
+                    sed -i '/http[[:space:]]*{/a \    include /etc/nginx/sites-enabled.d/*.conf;' /etc/nginx/nginx.conf
+                fi
+                hist "nano /etc/nginx/sites-available.d/proxy.conf"
+
+                if nginx -t; then
+                    systemctl enable --now nginx >/dev/null 2>&1 || true
+                    systemctl restart nginx >/dev/null 2>&1 || true
+                    hist "nginx -t && systemctl enable --now nginx && systemctl restart nginx"
+                    sleep 1
+                    if systemctl is-active --quiet nginx && ss -tln 2>/dev/null | grep -Eq '[:.]80[[:space:]]'; then
+                        log "Nginx reverse proxy запущен: web.${DOMAIN} -> ${HQ_RTR_EXT_IP}:${HQ_RTR_DNAT_WEB_PORT}, docker.${DOMAIN} -> ${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT}"
+                        st_nginx="yes"
+                    else
+                        err "Nginx не слушает порт 80"
+                    fi
+                else
+                    err "Ошибка конфигурации nginx -t"
+                fi
+            else
+                err "Не удалось установить nginx"
+            fi
+        fi
+
         save_profile
         flush_clean_history
-        print_summary "ISP" "SSH=${st_ssh}" "chrony=${st_chrony}"
+        print_summary "ISP" "SSH=${st_ssh}" "chrony=${st_chrony}" "nginx=${st_nginx}"
     }
 
     # --- 2. HQ-RTR ---
@@ -1464,14 +1551,14 @@ EOF
         fi
 
         set_ctx "HQ-RTR"
-        local ext_web_port ext_ssh_port
-        ext_web_port=$(ask_port "Внешний порт для веб-приложения HQ-SRV" "8080")
+        local ext_ssh_port
+        HQ_RTR_DNAT_WEB_PORT=$(ask_port "Внешний порт для веб-приложения HQ-SRV" "$HQ_RTR_DNAT_WEB_PORT")
         WEB_PORT=$(ask_port "Внутренний порт веб-сервера на HQ-SRV" "$WEB_PORT")
         ext_ssh_port=$(ask_port "Внешний порт для SSH на HQ-SRV" "$SSH_PORT_HQ_SRV")
         SSH_PORT_HQ_SRV=$(ask_port "Внутренний порт SSH на HQ-SRV" "$SSH_PORT_HQ_SRV")
 
         setup_router_dnat_interactive "$HQ_RTR_EXT_IF" "$HQ_RTR_EXT_IP" \
-            "tcp:${ext_web_port}:${HQ_SRV_IP}:${WEB_PORT}" \
+            "tcp:${HQ_RTR_DNAT_WEB_PORT}:${HQ_SRV_IP}:${WEB_PORT}" \
             "tcp:${ext_ssh_port}:${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}" && st_dnat="yes"
 
         if [ "$(ask_yn "Настроить chrony-клиент на HQ-RTR? (д/н)" "н")" = "y" ]; then
@@ -1506,15 +1593,15 @@ EOF
         getent ahostsv4 "hq-srv.${DOMAIN}" >/dev/null 2>&1 && st_dns="yes" || st_dns="no"
 
         set_ctx "BR-RTR"
-        local ext_app_port ext_ssh_port
-        ext_app_port=$(ask_port "Внешний порт для Docker-приложения BR-SRV" "$DOCKER_PORT")
+        local ext_ssh_port
+        BR_RTR_DNAT_DOCKER_PORT=$(ask_port "Внешний порт для Docker-приложения BR-SRV" "$BR_RTR_DNAT_DOCKER_PORT")
         DOCKER_PORT=$(ask_port "Внутренний порт Docker-приложения на BR-SRV" "$DOCKER_PORT")
         ext_ssh_port=$(ask_port "Внешний порт для SSH на BR-SRV" "$SSH_PORT_BR_SRV")
         SSH_PORT_BR_SRV=$(ask_port "Внутренний порт SSH на BR-SRV" "$SSH_PORT_BR_SRV")
 
         setup_chrony_client "$ISP_NTP_IP" && st_chrony="yes"
         setup_router_dnat_interactive "$BR_RTR_EXT_IF" "$BR_RTR_EXT_IP" \
-            "tcp:${ext_app_port}:${BR_SRV_IP}:${DOCKER_PORT}" \
+            "tcp:${BR_RTR_DNAT_DOCKER_PORT}:${BR_SRV_IP}:${DOCKER_PORT}" \
             "tcp:${ext_ssh_port}:${BR_SRV_IP}:${SSH_PORT_BR_SRV}" && st_dnat="yes"
 
         save_profile
@@ -2552,7 +2639,7 @@ EOF
         print_summary "BR-SRV" "SSH=${st_ssh}" "Samba=${st_samba}" "chrony=${st_chrony}" "docker=${st_docker}" "ansible=${st_ansible}"
     }
 
-    # --- 6. Sudoers на HQ-CLI (с восстановлением SSSD + keytab и выводом памятки) ---
+    # --- 6. Sudoers на HQ-CLI (с восстановлением чистого SSSD и выводом памятки) ---
     setup_hq_cli_sudo() {
         local standalone="${1:-1}"
         set_ctx "HQ-CLI:SUDO"
@@ -2730,7 +2817,7 @@ EOF
             fi
         fi
 
-        # 7.4 Ввод в домен AD + чистый SSSD + полное удаление попапа 'Новый билет'
+        # 7.4 Ввод в домен AD + чистый SSSD (без default_domain_suffix) + удаление попапа 'Новый билет'
         set_ctx "HQ-CLI:AD"
         if [ "$(ask_yn "Ввести HQ-CLI в домен $DOMAIN (Задание 1)? (д/н)" "д")" = "y" ]; then
             st_ad="no"
@@ -2835,7 +2922,7 @@ EOF
         echo "  Юзеры AD:    GROUP=$HQ_GROUP | PREFIX=$HQ_USER_PREFIX | RANGE=${HQ_USER_START}..$((HQ_USER_START+HQ_USER_COUNT-1))"
         echo "  Sudo HQ-CLI: CMDS=$SUDO_CMDS | NOPASSWD=$SUDO_NOPASSWD"
         echo "  Сеть / NTP:  ISP_NTP=$ISP_NTP_IP (stratum=$ISP_STRATUM, allow=$ISP_NTP_ALLOW)"
-        echo "  Роутеры:     HQ-RTR=$HQ_RTR_EXT_IF/$HQ_RTR_EXT_IP ($USER_HQ_RTR:$SSH_PORT_HQ_RTR) | BR-RTR=$BR_RTR_EXT_IF/$BR_RTR_EXT_IP ($USER_BR_RTR:$SSH_PORT_BR_RTR)"
+        echo "  Роутеры:     HQ-RTR=$HQ_RTR_EXT_IF/$HQ_RTR_EXT_IP ($USER_HQ_RTR:$SSH_PORT_HQ_RTR, dnat:$HQ_RTR_DNAT_WEB_PORT) | BR-RTR=$BR_RTR_EXT_IF/$BR_RTR_EXT_IP ($USER_BR_RTR:$SSH_PORT_BR_RTR, dnat:$BR_RTR_DNAT_DOCKER_PORT)"
         echo "  Серверы/CLI: HQ-SRV=$HQ_SRV_IP ($USER_HQ_SRV:$SSH_PORT_HQ_SRV) | BR-SRV=$BR_SRV_IP ($USER_BR_SRV:$SSH_PORT_BR_SRV) | HQ-CLI=$HQ_CLI_IP ($USER_HQ_CLI:$SSH_PORT_HQ_CLI)"
         echo "  RAID / NFS:  $RAID_DEV (lvl=$RAID_LEVEL, fs=$RAID_FS) -> $RAID_MOUNT | NFS=$NFS_EXPORT_DIR -> $CLI_NFS_MOUNT ($HQ_CLI_NET)"
         echo "  Web / DB:    DB=$WEB_DB_NAME | USER=$WEB_DB_USER | HOST=$WEB_DB_HOST | ROOT=$WEB_ROOT | PORT=$WEB_PORT"
@@ -2928,6 +3015,17 @@ EOF
         fi
 
         case "$DETECTED_ROLE" in
+            ISP)
+                if systemctl list-unit-files 2>/dev/null | grep -q '^nginx\.service'; then
+                    if systemctl is-active --quiet nginx && ss -tln 2>/dev/null | grep -Eq '[:.]80[[:space:]]'; then
+                        _chk_ok "Nginx reverse proxy активен на порту 80"
+                    else
+                        _chk_fail "Nginx установлен, но не слушает порт 80"
+                    fi
+                else
+                    _chk_info "Nginx на ISP не установлен (опционален для web/docker.${DOMAIN})"
+                fi
+                ;;
             HQ-RTR|BR-RTR)
                 [ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo 0)" = "1" ] && _chk_ok "ip_forward = 1" || _chk_fail "ip_forward = 0"
                 local dnat_cnt
@@ -3028,12 +3126,29 @@ EOF
                 ([ -f /etc/sudoers.d/hq_restricted ] && visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1) \
                     && _chk_ok "Sudoers (/etc/sudoers.d/hq_restricted) валиден" || _chk_fail "Sudoers не настроен"
 
+                # Проверка доступа к сайтам (прямые IP, DNAT и домены)
                 curl -fsS -m 3 "http://hq-srv.${DOMAIN}:${WEB_PORT}" >/dev/null 2>&1 \
-                    && _chk_ok "Доступ по домену http://hq-srv.${DOMAIN} OK" \
-                    || _chk_fail "Сайт http://hq-srv.${DOMAIN} недоступен"
+                    && _chk_ok "http://hq-srv.${DOMAIN} OK" \
+                    || _chk_fail "http://hq-srv.${DOMAIN} недоступен"
+                curl -fsS -m 3 "http://${HQ_RTR_EXT_IP}:${HQ_RTR_DNAT_WEB_PORT}" >/dev/null 2>&1 \
+                    && _chk_ok "DNAT http://${HQ_RTR_EXT_IP}:${HQ_RTR_DNAT_WEB_PORT} OK" \
+                    || _chk_fail "DNAT http://${HQ_RTR_EXT_IP}:${HQ_RTR_DNAT_WEB_PORT} недоступен"
                 curl -fsS -m 3 "http://br-srv.${DOMAIN}:${DOCKER_PORT}" >/dev/null 2>&1 \
-                    && _chk_ok "Доступ по домену http://br-srv.${DOMAIN}:${DOCKER_PORT} OK" \
-                    || _chk_fail "Сайт http://br-srv.${DOMAIN}:${DOCKER_PORT} недоступен"
+                    && _chk_ok "http://br-srv.${DOMAIN}:${DOCKER_PORT} OK" \
+                    || _chk_fail "http://br-srv.${DOMAIN}:${DOCKER_PORT} недоступен"
+                curl -fsS -m 3 "http://${BR_SRV_IP}:${DOCKER_PORT}" >/dev/null 2>&1 \
+                    && _chk_ok "http://${BR_SRV_IP}:${DOCKER_PORT} OK" \
+                    || _chk_fail "http://${BR_SRV_IP}:${DOCKER_PORT} недоступен"
+                curl -fsS -m 3 "http://${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT}" >/dev/null 2>&1 \
+                    && _chk_ok "DNAT http://${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT} OK" \
+                    || _chk_fail "DNAT http://${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT} недоступен"
+
+                curl -fsS -m 3 "http://web.${DOMAIN}" >/dev/null 2>&1 \
+                    && _chk_ok "Reverse Proxy http://web.${DOMAIN} OK" \
+                    || _chk_info "http://web.${DOMAIN} недоступен (включите Nginx в пункте ISP)"
+                curl -fsS -m 3 "http://docker.${DOMAIN}" >/dev/null 2>&1 \
+                    && _chk_ok "Reverse Proxy http://docker.${DOMAIN} OK" \
+                    || _chk_info "http://docker.${DOMAIN} недоступен (включите Nginx в пункте ISP)"
                 ;;
         esac
 
@@ -3058,8 +3173,8 @@ EOF
             command rm -f "$ENV_FILE"
             DOMAIN="au-team.irpo"; AD_REALM="AU-TEAM.IRPO"; AD_DOMAIN="AU-TEAM"; DC_SHORT="br-srv"
             ISP_NTP_IP="172.16.1.1"; ISP_STRATUM="5"; ISP_NTP_ALLOW="0/0"
-            HQ_RTR_EXT_IF="ens19"; HQ_RTR_EXT_IP="172.16.1.2"
-            BR_RTR_EXT_IF="ens19"; BR_RTR_EXT_IP="172.16.2.2"
+            HQ_RTR_EXT_IF="ens19"; HQ_RTR_EXT_IP="172.16.1.2"; HQ_RTR_DNAT_WEB_PORT="8080"
+            BR_RTR_EXT_IF="ens19"; BR_RTR_EXT_IP="172.16.2.2"; BR_RTR_DNAT_DOCKER_PORT="8080"
             HQ_SRV_IP="192.168.100.2"; BR_SRV_IP="192.168.0.2"
             HQ_CLI_IP="192.168.200.2"; HQ_CLI_NET="192.168.200.0/28"
             RAID_DEV="/dev/md0"; RAID_LEVEL="0"; RAID_FS="ext4"; RAID_MOUNT="/raid"
