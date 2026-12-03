@@ -1,6 +1,4 @@
 #!/bin/bash
-# Модуль 2 (+ опциональный Reverse Proxy & Basic Auth на ISP) — ALT Linux
-# Рекомендуемый запуск: source mod2.sh
 
 mod2_main() {
     set -u
@@ -18,7 +16,6 @@ mod2_main() {
     INVOCATION_CMD="$(fc -ln -1 2>/dev/null | sed 's/^[[:space:]]*//' || true)"
     local ENV_FILE="/root/.mod2_profile.env"
 
-    # Параметры по умолчанию (перезаписываются профилем, автодетектом и вводом)
     local DOMAIN="au-team.irpo" AD_REALM="AU-TEAM.IRPO" AD_DOMAIN="AU-TEAM" DC_SHORT="br-srv"
     local AD_ADMIN_USER="Administrator" AD_ADMIN_PASS="P@ssw0rd"
     local HQ_GROUP="hq" HQ_USER_PREFIX="hquser" HQ_USER_START="1" HQ_USER_COUNT="5" HQ_USER_PASS="P@ssw0rd"
@@ -75,7 +72,6 @@ mod2_main() {
         BROWSER_PKG ISO_DEV ISO_MOUNT
     )
 
-    # --- Логирование и итоги ---
     set_ctx() { LOG_CTX="$1"; }
     log()  { printf '\n\033[1;32m[%s] [%s] %s\033[0m\n' "$(date '+%H:%M:%S')" "$LOG_CTX" "$*"; }
     info() { printf '\033[1;36m[%s] [%s] %s\033[0m\n' "$(date '+%H:%M:%S')" "$LOG_CTX" "$*"; }
@@ -128,7 +124,6 @@ mod2_main() {
         echo ""
     }
 
-    # --- История команд ---
     hist() { [ -n "${1:-}" ] && HIST_LOG+=("$1"); }
 
     flush_clean_history() {
@@ -156,7 +151,6 @@ mod2_main() {
         history -r "$hist_file" 2>/dev/null || true
     }
 
-    # --- Ввод и валидация ---
     ask() { local v=""; read -r -p "$1 [$2]: " v; echo "${v:-$2}"; }
     ask_secret() { local v=""; read -r -s -p "$1 [Enter = оставить текущее]: " v; echo "" >&2; echo "${v:-$2}"; }
     ask_yn() {
@@ -210,7 +204,6 @@ mod2_main() {
         done
     }
 
-    # --- Единая проверка установки браузера (включая yandex-browser-stable) ---
     is_browser_installed() {
         local pkg="${1:-$BROWSER_PKG}"
         rpm -q "$pkg" >/dev/null 2>&1 && return 0
@@ -230,7 +223,6 @@ mod2_main() {
         chmod 600 "$ENV_FILE"
     }
 
-    # --- Автодетект среды ---
     resolve_host_ip() {
         local res=""
         res="$(getent ahostsv4 "$1" 2>/dev/null | awk '{print $1; exit}')"
@@ -285,7 +277,6 @@ mod2_main() {
     }
 
     detect_environment() {
-        # shellcheck disable=SC1090
         [ -f "$ENV_FILE" ] && source "$ENV_FILE" 2>/dev/null || true
 
         local cur_fqdn cur_short
@@ -351,8 +342,7 @@ mod2_main() {
         fi
         ISO_DEV="$(detect_iso_device)"
     }
-
-    # --- Базовые системные помощники ---
+    
     apt_install() {
         if [ "$APT_UPDATED" -eq 0 ]; then
             info "Обновление списков пакетов (apt-get update)..."
@@ -400,15 +390,12 @@ mod2_main() {
         fi
     }
 
-    # --- Проверка наличия PAM-модуля в системе ---
     has_pam_so() {
         local mod="$1"
         [ -f "/lib64/security/${mod}" ] || [ -f "/lib/security/${mod}" ] || [ -f "/usr/lib64/security/${mod}" ] || [ -f "/usr/lib/security/${mod}" ]
     }
 
-    # --- Принудительная сборка чистого PAM-стека под Winbind (фиксит и su, и графический вход GDM/LightDM!) ---
     switch_pam_to_winbind() {
-        # 1. Гарантируем наличие pam_winbind.so (в ALT apt-rpm умеет ставить пакет прямо по пути к файлу!)
         if ! has_pam_so "pam_winbind.so"; then
             info "Модуль pam_winbind.so не найден — устанавливаю через apt-get..."
             apt_install /lib64/security/pam_winbind.so >/dev/null 2>&1 || \
@@ -419,7 +406,6 @@ mod2_main() {
             return 1
         fi
 
-        # 2. Чистый /etc/security/pam_winbind.conf (krb5_auth = no, чтобы Kerberos не ломал вход по паролю)
         mkdir -p /etc/security
         cat > /etc/security/pam_winbind.conf <<'WBCONF'
 [global]
@@ -430,7 +416,6 @@ mkhomedir = yes
 WBCONF
         hist "nano /etc/security/pam_winbind.conf"
 
-        # 3. Бэкап и принудительная перезапись чистых файлов PAM (без битых правил штатного шаблона ALT)
         [ -f /etc/pam.d/system-auth-winbind ] && [ ! -f /etc/pam.d/system-auth-winbind.orig ] && \
             command cp -f /etc/pam.d/system-auth-winbind /etc/pam.d/system-auth-winbind.orig
         [ -f /etc/pam.d/system-auth-use_first_pass-winbind ] && [ ! -f /etc/pam.d/system-auth-use_first_pass-winbind.orig ] && \
@@ -480,7 +465,6 @@ password    required      pam_deny.so
 ${sess_lines}
 EOF
 
-        # 4. Переключаем ВСЕ симлинки /etc/pam.d/system-auth* на winbind
         ln -sf system-auth-winbind /etc/pam.d/system-auth
         ln -sf system-auth-use_first_pass-winbind /etc/pam.d/system-auth-use_first_pass
         local p_link p_tgt p_new
@@ -498,7 +482,6 @@ EOF
         return 0
     }
 
-    # --- Гарантированный запуск доменной аутентификации (SSSD -> полный Winbind+PAM фолбэк) ---
     ensure_ad_daemon_ready() {
         local sample_user="${1:-${HQ_USER_PREFIX}${HQ_USER_START}}"
         local prev_ctx="$LOG_CTX"
@@ -511,7 +494,6 @@ EOF
             set_ctx "$prev_ctx"; return 0
         fi
 
-        # 1. Проверяем keytab и krb5.conf
         if [ ! -s /etc/krb5.keytab ] && net ads testjoin >/dev/null 2>&1; then
             warn "/etc/krb5.keytab отсутствует или пуст — создаю..."
             net ads keytab create -U "${AD_ADMIN_USER}%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
@@ -540,7 +522,6 @@ EOF
             hist "nano /etc/krb5.conf"
         fi
 
-        # 2. Уровень 1: SSSD (убираем битый drop-in, пробуем системный memberof.so)
         apt-get install -y sssd sssd-ad sssd-krb5 sssd-tools >/dev/null 2>&1 || true
         command rm -f /etc/systemd/system/sssd.service.d/ldb.conf 2>/dev/null || true
         local ldb_mod="" ldb_dir=""
@@ -616,7 +597,6 @@ EOF
             sleep 1; w=$((w + 1))
         done
 
-        # 3. Уровень 2: полный фолбэк на Samba Winbind (NSS + перезаписанный чистый PAM)
         warn "SSSD не запустился — переключаю NSS и PAM на чистый Samba Winbind (RID)..."
         systemctl disable --now sssd >/dev/null 2>&1 || true
         apt-get install -y samba-winbind samba-winbind-clients >/dev/null 2>&1 || true
@@ -675,7 +655,6 @@ EOF
         return 1
     }
 
-    # --- ШАГ 1 НА КАЖДОЙ МАШИНЕ: SSH-доступ для Ansible ---
     ensure_local_ssh_access() {
         local role="${1:-${DETECTED_ROLE:-NODE}}" prev_ctx="$LOG_CTX"
         set_ctx "${role}:SSH"
@@ -782,7 +761,6 @@ EOF
         err "Служба sshd не слушает порт ${ssh_port}!"; set_ctx "$prev_ctx"; return 1
     }
 
-    # --- Безопасный поиск свободных дисков ---
     detect_free_disks() {
         local excluded=" " mnt src base_disk md_dev slave disk
         for mnt in / /boot /boot/efi; do
@@ -813,7 +791,6 @@ EOF
         done < <(lsblk -dn -o NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}')
     }
 
-    # --- Монтирование и Preflight ISO ---
     mount_iso_source() {
         local src="$1"
         mkdir -p "$ISO_MOUNT"
@@ -895,7 +872,6 @@ EOF
         done
     }
 
-    # --- Запуск MariaDB ---
     ensure_mariadb_running() {
         local prev_ctx="$LOG_CTX" waited=0 sock_path=""
         set_ctx "${prev_ctx}:MARIADB"
@@ -932,7 +908,6 @@ EOF
         set_ctx "$prev_ctx"; return 1
     }
 
-    # --- Chrony-клиент ---
     setup_chrony_client() {
         local ntp_ip="$1" prev_ctx="$LOG_CTX"
         set_ctx "${prev_ctx}:CHRONY"
@@ -969,7 +944,6 @@ EOF
         else err "Chrony не видит $ntp_ip."; set_ctx "$prev_ctx"; return 1; fi
     }
 
-    # --- Интерактивный DNAT (строго по -d <ext_ip>, без -i ens19, защита от спама/дублей) ---
     setup_router_dnat_interactive() {
         local ext_if="$1" ext_ip="$2"; shift 2
         local -a rules=("$@")
@@ -1066,7 +1040,6 @@ EOF
         hint "Enter принимает значение в [скобках]."; echo ""
     }
 
-    # --- 1. ISP ---
     setup_isp() {
         set_ctx "ISP"; fix_boot_hang
         local st_ssh="skip" st_chrony="no" st_nginx="skip"
@@ -1193,7 +1166,6 @@ EOF
         print_summary "ISP" "SSH=${st_ssh}" "chrony=${st_chrony}" "nginx=${st_nginx}"
     }
 
-    # --- 2. HQ-RTR ---
     setup_hq_rtr() {
         set_ctx "HQ-RTR"; fix_boot_hang
         local st_ssh="skip" st_dns="skip" st_dnat="no" st_chrony="skip"
@@ -1228,7 +1200,6 @@ EOF
         print_summary "HQ-RTR" "SSH=${st_ssh}" "DNS=${st_dns}" "DNAT=${st_dnat}" "chrony=${st_chrony}"
     }
 
-    # --- 3. BR-RTR ---
     setup_br_rtr() {
         set_ctx "BR-RTR"; fix_boot_hang
         local st_ssh="skip" st_dns="skip" st_chrony="no" st_dnat="no"
@@ -1261,7 +1232,6 @@ EOF
         print_summary "BR-RTR" "SSH=${st_ssh}" "DNS=${st_dns}" "chrony=${st_chrony}" "DNAT=${st_dnat}"
     }
 
-    # --- 4. HQ-SRV ---
     setup_hq_srv() {
         set_ctx "HQ-SRV"; fix_boot_hang
         local st_ssh="skip" st_srv="skip" st_raid="skip" st_nfs="skip" st_chrony="skip" st_web="skip"
@@ -1270,7 +1240,6 @@ EOF
         DOMAIN=$(ask_domain "Домен организации" "$DOMAIN"); AD_REALM="${DOMAIN^^}"
         DC_SHORT=$(ask "Короткое имя DC" "$DC_SHORT")
 
-        # 4.1 DNS SRV без дублей
         set_ctx "HQ-SRV:DNS"
         apply_etcnet_dns "127.0.0.1" "77.88.8.7" ""
         local -a zfiles=()
@@ -1301,7 +1270,6 @@ EOF
             host -t SRV "_ldap._tcp.${DOMAIN}" 127.0.0.1 >/dev/null 2>&1 && st_srv="yes(+${added})" || { err "DNS SRV не резолвится"; st_srv="no"; }
         fi
 
-        # 4.2 RAID
         set_ctx "HQ-SRV:RAID"
         if [ "$(ask_yn "Настроить RAID-массив (Задание 2)? (д/н)" "д")" = "y" ]; then
             st_raid="no"; lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS 2>/dev/null || lsblk; hist "lsblk"
@@ -1404,7 +1372,6 @@ EOF
             fi
         fi
 
-        # 4.3 NFS-сервер
         set_ctx "HQ-SRV:NFS"
         if [ "$(ask_yn "Настроить NFS-сервер (Задание 3)? (д/н)" "д")" = "y" ]; then
             st_nfs="no"
@@ -1423,14 +1390,12 @@ EOF
             fi
         fi
 
-        # 4.4 Chrony
         set_ctx "HQ-SRV"
         if [ "$(ask_yn "Настроить chrony-клиент на HQ-SRV (Задание 4)? (д/н)" "д")" = "y" ]; then
             ISP_NTP_IP=$(ask_ip "IP NTP-сервера ISP" "$ISP_NTP_IP")
             setup_chrony_client "$ISP_NTP_IP" && st_chrony="yes" || st_chrony="no"
         fi
 
-        # 4.5 Веб-приложение (Задание 7)
         set_ctx "HQ-SRV:WEB"
         if [ "$(ask_yn "Развернуть веб-приложение из Additional.iso (Задание 7)? (д/н)" "д")" = "y" ]; then
             st_web="no"
@@ -1513,7 +1478,6 @@ PYEOF
         print_summary "HQ-SRV" "SSH=${st_ssh}" "SRV=${st_srv}" "RAID=${st_raid}" "NFS=${st_nfs}" "chrony=${st_chrony}" "web=${st_web}"
     }
 
-    # --- 5. BR-SRV ---
     setup_br_srv() {
         set_ctx "BR-SRV"; fix_boot_hang
         local st_ssh="skip" st_samba="skip" st_chrony="skip" st_docker="skip" st_ansible="skip"
@@ -1524,7 +1488,6 @@ PYEOF
         DC_SHORT="$(hostname -s 2>/dev/null || echo "$DC_SHORT")"
         HQ_SRV_IP=$(ask_ip "IP HQ-SRV (DNS-форвардер)" "$HQ_SRV_IP")
 
-        # 5.1 Samba DC
         set_ctx "BR-SRV:SAMBA"
         if [ "$(ask_yn "Настроить Samba DC (политика паролей, группа, пользователи)? (д/н)" "д")" = "y" ]; then
             st_samba="no"; local sr=1
@@ -1590,14 +1553,12 @@ PYEOF
             fi
         fi
 
-        # 5.2 Chrony
         set_ctx "BR-SRV"
         if [ "$(ask_yn "Настроить chrony-клиент на BR-SRV (Задание 4)? (д/н)" "д")" = "y" ]; then
             ISP_NTP_IP=$(ask_ip "IP NTP-сервера ISP" "$ISP_NTP_IP")
             setup_chrony_client "$ISP_NTP_IP" && st_chrony="yes" || st_chrony="no"
         fi
 
-        # 5.3 Docker
         set_ctx "BR-SRV:DOCKER"
         if [ "$(ask_yn "Развернуть Docker-приложение из Additional.iso (Задание 6)? (д/н)" "д")" = "y" ]; then
             st_docker="no"
@@ -1789,7 +1750,6 @@ EOF
             fi
         fi
 
-        # 5.4 Ansible
         set_ctx "BR-SRV:ANSIBLE"
         if [ "$(ask_yn "Настроить Ansible (Задание 5)? (д/н)" "д")" = "y" ]; then
             st_ansible="no"
@@ -1877,7 +1837,6 @@ EOF
         print_summary "BR-SRV" "SSH=${st_ssh}" "Samba=${st_samba}" "chrony=${st_chrony}" "docker=${st_docker}" "ansible=${st_ansible}"
     }
 
-    # --- 6. Sudoers на HQ-CLI ---
     setup_hq_cli_sudo() {
         local standalone="${1:-1}" st_sudo="no"
         set_ctx "HQ-CLI:SUDO"
@@ -1938,7 +1897,6 @@ EOF
         return 1
     }
 
-    # --- 7. HQ-CLI ---
     setup_hq_cli() {
         set_ctx "HQ-CLI"; fix_boot_hang
         local st_ssh="skip" st_chrony="skip" st_nfs="skip" st_browser="skip" st_ad="skip" st_sudo="skip"
@@ -2042,7 +2000,6 @@ EOF
         print_client_cheatsheet
     }
 
-    # --- Сервисные пункты ---
     show_parameters() {
         printf '\n\033[1;36m=== Текущие параметры ===\033[0m\n'
         echo "  AD:       DOMAIN=$DOMAIN | REALM=$AD_REALM | WG=$AD_DOMAIN | DC=$DC_SHORT | GRP=$HQ_GROUP | ${HQ_USER_PREFIX}${HQ_USER_START}..$((HQ_USER_START+HQ_USER_COUNT-1))"
@@ -2161,12 +2118,9 @@ EOF
         esac
     }
 
-    # --- Точка входа ---
     detect_environment; set_ctx "MENU"; clear
-    echo "================================================================"
     echo "   МОДУЛЬ 2 (ALT Linux) — финальный адаптивный скрипт"
     echo "   Порядок: 1.ISP -> 2.HQ-RTR/BR-RTR -> 3.HQ-SRV -> 4.BR-SRV -> 5.HQ-CLI -> 6.HQ-CLI-SUDO"
-    echo "================================================================"
     info "Хост: $(hostname -f 2>/dev/null || hostname) | Домен: $DOMAIN | Роль: ${DETECTED_ROLE:-не определена}"
     info "Автодетект: HQ-SRV=$HQ_SRV_IP, BR-SRV=$BR_SRV_IP, HQ-CLI=$HQ_CLI_IP, ISP/NTP=$ISP_NTP_IP, ISO=$ISO_DEV"
     echo ""
