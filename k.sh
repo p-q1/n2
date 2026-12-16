@@ -1,5 +1,5 @@
 #!/bin/bash
-# Модуль 2 (+ опциональный Reverse Proxy & Basic Auth на ISP) - ALT Linux
+# Модуль 2 (+ опциональный Reverse Proxy & Basic Auth на ISP) — ALT Linux
 # Рекомендуемый запуск: source mod2.sh
 
 mod2_main() {
@@ -18,7 +18,7 @@ mod2_main() {
     INVOCATION_CMD="$(fc -ln -1 2>/dev/null | sed 's/^[[:space:]]*//' || true)"
     local ENV_FILE="/root/.mod2_profile.env"
 
-    # Параметры по умолчанию
+    # Параметры по умолчанию (перезаписываются профилем, автодетектом и вводом)
     local DOMAIN="au-team.irpo" AD_REALM="AU-TEAM.IRPO" AD_DOMAIN="AU-TEAM" DC_SHORT="br-srv"
     local AD_ADMIN_USER="Administrator" AD_ADMIN_PASS="P@ssw0rd"
     local HQ_GROUP="hq" HQ_USER_PREFIX="hquser" HQ_USER_START="1" HQ_USER_COUNT="5" HQ_USER_PASS="P@ssw0rd"
@@ -128,7 +128,9 @@ mod2_main() {
         echo ""
     }
 
-    # --- Проверка и установка русской локали ---
+    # =========================================================================
+    # >>> НОВОЕ: Проверка и установка русского языка без перезагрузки
+    # =========================================================================
     setup_russian_locale() {
         local prev_ctx="$LOG_CTX"
         set_ctx "LOCALE"
@@ -149,11 +151,13 @@ mod2_main() {
             elif command -v locale-gen >/dev/null 2>&1; then
                 locale-gen ru_RU.UTF-8 2>/dev/null || true
             fi
+            # На ALT Linux локаль можно добавить через control
             if command -v control >/dev/null 2>&1; then
                 control locale ru_RU.UTF-8 2>/dev/null || true
             fi
         fi
 
+        # Настраиваем /etc/sysconfig/i18n (ALT Linux)
         if [ -f /etc/sysconfig/i18n ]; then
             if ! grep -q '^LANG=ru_RU\.UTF-8' /etc/sysconfig/i18n 2>/dev/null; then
                 sed -i '/^LANG=/d' /etc/sysconfig/i18n 2>/dev/null || true
@@ -171,6 +175,7 @@ mod2_main() {
         fi
         hist "nano /etc/sysconfig/i18n"
 
+        # Настраиваем шрифт консоли для кириллицы (без перезагрузки)
         if [ -f /etc/sysconfig/consolefont ]; then
             sed -i '/^SYSFONT=/d;/^SYSFONTACM=/d;/^UNICODE=/d' /etc/sysconfig/consolefont 2>/dev/null || true
             {
@@ -184,18 +189,22 @@ mod2_main() {
         fi
         hist "nano /etc/sysconfig/consolefont"
 
+        # Применяем локаль в текущей сессии
         export LANG=ru_RU.UTF-8
         export LC_ALL=ru_RU.UTF-8
 
+        # Применяем шрифт консоли (если есть активная консоль)
         if command -v setfont >/dev/null 2>&1 && [ -t 0 ]; then
             setfont UniCyr_8x16 2>/dev/null || true
         fi
 
+        # Применяем через localectl, если доступен
         if command -v localectl >/dev/null 2>&1; then
             localectl set-locale LANG=ru_RU.UTF-8 2>/dev/null || true
             localectl set-keymap ru 2>/dev/null || true
         fi
 
+        # Настраиваем X11 (если установлен графический стек)
         if [ -d /etc/X11/xorg.conf.d ]; then
             cat > /etc/X11/xorg.conf.d/00-keyboard.conf <<'XCONF'
 Section "InputClass"
@@ -212,14 +221,9 @@ XCONF
         set_ctx "$prev_ctx"
     }
 
-    # --- Проверка наличия docker compose ---
-    has_docker_compose() {
-        docker compose version >/dev/null 2>&1 && return 0
-        command -v docker-compose >/dev/null 2>&1 && return 0
-        return 1
-    }
-
-    # --- Установка зависимостей Модуля 2 ---
+    # =========================================================================
+    # >>> НОВОЕ: Установка всех зависимостей Модуля 2
+    # =========================================================================
     install_module2_deps() {
         local prev_ctx="$LOG_CTX"
         set_ctx "DEPS"
@@ -234,7 +238,7 @@ XCONF
             sshpass chrony nginx openssl iptables mdadm
             nfs-server nfs-utils nfs-clients rpcbind
             apache2 apache2-mod_php8.3 php8.3-mysqlnd-mysqli mariadb-server
-            task-samba-dc ansible docker-engine
+            task-samba-dc ansible docker-engine docker-compose-v2
             task-auth-ad-sssd
         )
 
@@ -252,47 +256,13 @@ XCONF
             log "Все базовые пакеты Модуля 2 уже установлены."
         fi
 
-        # Отдельная проверка docker compose (пакет может называться по-разному)
-        if ! has_docker_compose; then
-            info "docker compose не найден. Пробую установить варианты..."
-            for cp in docker-compose-v2 docker-compose-plugin docker-compose; do
-                if apt-get install -y "$cp" >/dev/null 2>&1; then
-                    info "Установлен пакет: $cp"
-                    hist "apt-get install -y $cp"
-                    break
-                fi
-            done
-        fi
-
-        # Если всё ещё нет compose - скачиваем плагин v2 вручную
-        if ! has_docker_compose; then
-            warn "docker compose отсутствует в репозитории. Пробую скачать плагин..."
-            mkdir -p /usr/local/lib/docker/cli-plugins /usr/libexec/docker/cli-plugins
-            if command -v curl >/dev/null 2>&1; then
-                if curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64" \
-                    -o /usr/local/lib/docker/cli-plugins/docker-compose 2>/dev/null; then
-                    chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
-                    ln -sf /usr/local/lib/docker/cli-plugins/docker-compose /usr/libexec/docker/cli-plugins/docker-compose 2>/dev/null || true
-                    ln -sf /usr/local/lib/docker/cli-plugins/docker-compose /usr/local/bin/docker-compose 2>/dev/null || true
-                    hist "curl -fsSL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 -o /usr/local/lib/docker/cli-plugins/docker-compose"
-                else
-                    warn "Не удалось скачать docker-compose (нет интернета или блокировка)."
-                fi
-            fi
-        fi
-
-        if has_docker_compose; then
-            log "docker compose готов."
-        else
-            warn "docker compose всё ещё недоступен - контейнеры можно будет запустить через docker run при наличии образов."
-        fi
-
+        # Для HQ-CLI дополнительно yandex-browser
         if [ "$DETECTED_ROLE" = "HQ-CLI" ]; then
             if ! is_browser_installed "$BROWSER_PKG"; then
                 info "Установка браузера для HQ-CLI..."
                 apt-get install -y yandex-browser-stable 2>/dev/null || \
                 apt-get install -y yandex-browser 2>/dev/null || \
-                warn "yandex-browser не установлен - проверьте вручную."
+                warn "yandex-browser не установлен — проверьте вручную."
             fi
         fi
 
@@ -382,6 +352,7 @@ XCONF
         done
     }
 
+    # --- Единая проверка установки браузера (включая yandex-browser-stable) ---
     is_browser_installed() {
         local pkg="${1:-$BROWSER_PKG}"
         rpm -q "$pkg" >/dev/null 2>&1 && return 0
@@ -456,6 +427,7 @@ XCONF
     }
 
     detect_environment() {
+        # shellcheck disable=SC1090
         [ -f "$ENV_FILE" ] && source "$ENV_FILE" 2>/dev/null || true
 
         local cur_fqdn cur_short
@@ -570,14 +542,16 @@ XCONF
         fi
     }
 
+    # --- Проверка наличия PAM-модуля в системе ---
     has_pam_so() {
         local mod="$1"
         [ -f "/lib64/security/${mod}" ] || [ -f "/lib/security/${mod}" ] || [ -f "/usr/lib64/security/${mod}" ] || [ -f "/usr/lib/security/${mod}" ]
     }
 
+    # --- Принудительная сборка чистого PAM-стека под Winbind ---
     switch_pam_to_winbind() {
         if ! has_pam_so "pam_winbind.so"; then
-            info "Модуль pam_winbind.so не найден - устанавливаю через apt-get..."
+            info "Модуль pam_winbind.so не найден — устанавливаю через apt-get..."
             apt_install /lib64/security/pam_winbind.so >/dev/null 2>&1 || \
             apt_install samba-winbind-clients samba-winbind task-auth-ad-winbind >/dev/null 2>&1 || true
         fi
@@ -662,6 +636,7 @@ EOF
         return 0
     }
 
+    # --- Гарантированный запуск доменной аутентификации (SSSD -> полный Winbind+PAM фолбэк) ---
     ensure_ad_daemon_ready() {
         local sample_user="${1:-${HQ_USER_PREFIX}${HQ_USER_START}}"
         local prev_ctx="$LOG_CTX"
@@ -675,7 +650,7 @@ EOF
         fi
 
         if [ ! -s /etc/krb5.keytab ] && net ads testjoin >/dev/null 2>&1; then
-            warn "/etc/krb5.keytab отсутствует или пуст - создаю..."
+            warn "/etc/krb5.keytab отсутствует или пуст — создаю..."
             net ads keytab create -U "${AD_ADMIN_USER}%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
             hist "net ads keytab create -U ${AD_ADMIN_USER}"
         fi
@@ -777,7 +752,7 @@ EOF
             sleep 1; w=$((w + 1))
         done
 
-        warn "SSSD не запустился - переключаю NSS и PAM на чистый Samba Winbind (RID)..."
+        warn "SSSD не запустился — переключаю NSS и PAM на чистый Samba Winbind (RID)..."
         systemctl disable --now sssd >/dev/null 2>&1 || true
         apt-get install -y samba-winbind samba-winbind-clients >/dev/null 2>&1 || true
 
@@ -852,7 +827,7 @@ EOF
 
         local cur_port; cur_port="$(detect_local_ssh_port)"
         if { [ "$role" = "HQ-RTR" ] || [ "$role" = "BR-RTR" ]; } && [ "$cur_port" = "2027" ]; then
-            warn "Сейчас sshd на роутере $role слушает порт 2027 - конфликт с DNAT 2027! Рекомендуется порт 22."
+            warn "Сейчас sshd на роутере $role слушает порт 2027 — конфликт с DNAT 2027! Рекомендуется порт 22."
         fi
         [ "$(ask_yn "Проверить/настроить SSH-пользователя для Ansible на $role? (д/н)" "д")" != "y" ] && { set_ctx "$prev_ctx"; return 2; }
 
@@ -1035,7 +1010,7 @@ EOF
                     find "$ISO_MOUNT" -maxdepth 4 2>/dev/null | sed 's/^/  /'
                     local custom_comp; custom_comp=$(ask "Путь к compose-файлу (или Enter для автогенерации)" "")
                     if [ -n "$custom_comp" ] && [ -f "$custom_comp" ]; then ISO_FOUND_COMPOSE="$custom_comp"
-                    elif [ "$(ask_yn "Сгенерировать compose.yaml автоматически? (д/н)" "д")" = "y" ]; then ISO_ALLOW_AUTOGEN_COMPOSE=1
+                    elif [ "$(ask_yn "Сгенерировать compose.yaml автоматически с анализом db.py? (д/н)" "д")" = "y" ]; then ISO_ALLOW_AUTOGEN_COMPOSE=1
                     else critical_fail=1; fi
                 fi
             fi
@@ -1208,7 +1183,9 @@ EOF
         set_ctx "$prev_ctx"; return "$all_ok"
     }
 
-    # --- RAID + NFS (критично для RAID 0) ---
+    # =========================================================================
+    # >>> НОВОЕ: Улучшенная настройка RAID + NFS (критично для RAID 0)
+    # =========================================================================
     setup_raid_and_nfs() {
         local prev_ctx="$LOG_CTX"
         set_ctx "HQ-SRV:RAID+NFS"
@@ -1218,6 +1195,7 @@ EOF
             set_ctx "$prev_ctx"; return 1
         fi
 
+        # 1. Сохраняем конфигурацию RAID (критично для NFS после перезагрузки)
         info "Сохранение конфигурации RAID в /etc/mdadm.conf и /etc/mdadm/mdadm.conf..."
         mkdir -p /etc/mdadm
         {
@@ -1227,31 +1205,37 @@ EOF
         command cp -f /etc/mdadm.conf /etc/mdadm/mdadm.conf 2>/dev/null || true
         hist "mdadm --detail --scan --verbose > /etc/mdadm.conf"
 
+        # 2. Убеждаемся, что RAID смонтирован
         if ! mountpoint -q "$RAID_MOUNT"; then
             info "RAID не смонтирован. Монтирую $RAID_DEV -> $RAID_MOUNT..."
             mkdir -p "$RAID_MOUNT"
             if ! mount "$RAID_DEV" "$RAID_MOUNT" 2>/dev/null; then
+                # Попробуем найти ФС
                 local fstype; fstype="$(blkid -s TYPE -o value "$RAID_DEV" 2>/dev/null || echo "$RAID_FS")"
                 mount -t "$fstype" "$RAID_DEV" "$RAID_MOUNT" || { err "Не удалось смонтировать $RAID_DEV в $RAID_MOUNT"; set_ctx "$prev_ctx"; return 1; }
             fi
         fi
 
+        # 3. Создаём каталог для NFS и настраиваем права
         info "Подготовка каталога $NFS_EXPORT_DIR..."
         mkdir -p "$NFS_EXPORT_DIR"
         chmod 777 "$NFS_EXPORT_DIR"
         chmod 755 "$RAID_MOUNT" 2>/dev/null || true
 
+        # 4. Проверяем наличие пакетов NFS
         local nfs_ok=1
         for pkg in nfs-server nfs-utils rpcbind; do
             rpm -q "$pkg" >/dev/null 2>&1 || { apt_install "$pkg" >/dev/null 2>&1 || nfs_ok=0; }
         done
         [ "$nfs_ok" -eq 0 ] && { err "Не удалось установить NFS-пакеты"; set_ctx "$prev_ctx"; return 1; }
 
+        # 5. Настраиваем /etc/exports
         touch /etc/exports
         sed -i "\|^${NFS_EXPORT_DIR}[[:space:]]|d" /etc/exports 2>/dev/null || true
         echo "${NFS_EXPORT_DIR} ${HQ_CLI_NET}(${NFS_EXPORT_OPTS})" >> /etc/exports
         hist "nano /etc/exports"
 
+        # 6. Запускаем службы
         command -v control >/dev/null 2>&1 && control rpcbind server 2>/dev/null || true
         systemctl enable --now rpcbind >/dev/null 2>&1 || true
         systemctl enable --now nfs-server >/dev/null 2>&1 || systemctl enable --now nfs >/dev/null 2>&1 || true
@@ -1259,7 +1243,10 @@ EOF
         systemctl restart nfs-server 2>/dev/null || systemctl restart nfs 2>/dev/null || true
         hist "systemctl enable --now rpcbind nfs-server && systemctl restart nfs-server"
 
+        # 7. Применяем экспорт
         exportfs -arv 2>/dev/null || true
+
+        # 8. Проверяем, что экспорт виден
         sleep 1
         if exportfs -s 2>/dev/null | grep -qF "$NFS_EXPORT_DIR"; then
             log "NFS-экспорт $NFS_EXPORT_DIR активен."
@@ -1275,15 +1262,15 @@ EOF
         printf '\n\033[1;35m=== ПЛАН НАСТРОЙКИ: %s ===\033[0m\n' "$m"
         case "$m" in
             ISP)
-                echo "  - SSH (${USER_ISP}:${SSH_PORT_ISP}) + Chrony (чистый local stratum ${ISP_STRATUM})"
-                echo "  - Nginx Reverse Proxy: web.${DOMAIN} (Basic Auth ${PROXY_AUTH_USER}/${PROXY_AUTH_PASS}) -> ${HQ_RTR_EXT_IP}:${HQ_RTR_DNAT_WEB_PORT}, docker.${DOMAIN} -> ${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT}"
+                echo "  • SSH (${USER_ISP}:${SSH_PORT_ISP}) + Chrony (чистый local stratum ${ISP_STRATUM})"
+                echo "  • Nginx Reverse Proxy: web.${DOMAIN} (Basic Auth ${PROXY_AUTH_USER}/${PROXY_AUTH_PASS}) -> ${HQ_RTR_EXT_IP}:${HQ_RTR_DNAT_WEB_PORT}, docker.${DOMAIN} -> ${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT}"
                 ;;
-            HQ-RTR) echo "  - SSH (${USER_HQ_RTR}:22) + DNS -> ${HQ_SRV_IP} + DNAT ${HQ_RTR_EXT_IP}:${HQ_RTR_DNAT_WEB_PORT}/${SSH_PORT_HQ_SRV} -> ${HQ_SRV_IP}" ;;
-            BR-RTR) echo "  - SSH (${USER_BR_RTR}:22) + DNS -> ${HQ_SRV_IP} + Chrony -> ${ISP_NTP_IP} + DNAT ${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT}/${SSH_PORT_BR_SRV} -> ${BR_SRV_IP}" ;;
-            HQ-SRV) echo "  - SSH (${USER_HQ_SRV}:${SSH_PORT_HQ_SRV}) + DNS SRV + RAID ${RAID_DEV} (${RAID_LEVEL}/${RAID_FS}->${RAID_MOUNT}) + NFS (${NFS_EXPORT_DIR}->${HQ_CLI_NET}) + Chrony + Web (${WEB_DB_NAME}/${WEB_DB_USER})" ;;
-            BR-SRV) echo "  - SSH (${USER_BR_SRV}:${SSH_PORT_BR_SRV}) + Samba DC (${DOMAIN}, ${HQ_GROUP}, ${HQ_USER_PREFIX}${HQ_USER_START}..$((HQ_USER_START+HQ_USER_COUNT-1))) + Chrony + Docker (${DOCKER_PROJECT}:${DOCKER_PORT}) + Ansible (4 узла)" ;;
-            HQ-CLI) echo "  - SSH (${USER_HQ_CLI}:${SSH_PORT_HQ_CLI}) + Chrony + NFS (${CLI_NFS_MOUNT} + nfs://) + ${BROWSER_PKG} + Домен ${DOMAIN} (SSSD/Winbind + чистый PAM) + Sudoers (${SUDO_CMDS})" ;;
-            HQ-CLI-SUDO) echo "  - Восстановление SSSD/Winbind + чистый PAM + Sudoers для '${HQ_GROUP}' (${SUDO_CMDS}) + Памятка" ;;
+            HQ-RTR) echo "  • SSH (${USER_HQ_RTR}:22) + DNS -> ${HQ_SRV_IP} + DNAT ${HQ_RTR_EXT_IP}:${HQ_RTR_DNAT_WEB_PORT}/${SSH_PORT_HQ_SRV} -> ${HQ_SRV_IP}" ;;
+            BR-RTR) echo "  • SSH (${USER_BR_RTR}:22) + DNS -> ${HQ_SRV_IP} + Chrony -> ${ISP_NTP_IP} + DNAT ${BR_RTR_EXT_IP}:${BR_RTR_DNAT_DOCKER_PORT}/${SSH_PORT_BR_SRV} -> ${BR_SRV_IP}" ;;
+            HQ-SRV) echo "  • SSH (${USER_HQ_SRV}:${SSH_PORT_HQ_SRV}) + DNS SRV + RAID ${RAID_DEV} (${RAID_LEVEL}/${RAID_FS}->${RAID_MOUNT}) + NFS (${NFS_EXPORT_DIR}->${HQ_CLI_NET}) + Chrony + Web (${WEB_DB_NAME}/${WEB_DB_USER})" ;;
+            BR-SRV) echo "  • SSH (${USER_BR_SRV}:${SSH_PORT_BR_SRV}) + Samba DC (${DOMAIN}, ${HQ_GROUP}, ${HQ_USER_PREFIX}${HQ_USER_START}..$((HQ_USER_START+HQ_USER_COUNT-1))) + Chrony + Docker (${DOCKER_PROJECT}:${DOCKER_PORT}) + Ansible (4 узла)" ;;
+            HQ-CLI) echo "  • SSH (${USER_HQ_CLI}:${SSH_PORT_HQ_CLI}) + Chrony + NFS (${CLI_NFS_MOUNT} + nfs://) + ${BROWSER_PKG} + Домен ${DOMAIN} (SSSD/Winbind + чистый PAM) + Sudoers (${SUDO_CMDS})" ;;
+            HQ-CLI-SUDO) echo "  • Восстановление SSSD/Winbind + чистый PAM + Sudoers для '${HQ_GROUP}' (${SUDO_CMDS}) + Памятка" ;;
         esac
         hint "Enter принимает значение в [скобках]."; echo ""
     }
@@ -1335,26 +1322,13 @@ EOF
             if apt_install nginx; then
                 local auth_block=""
                 if [ "$PROXY_AUTH_ENABLED" = "y" ]; then
-                    apt-get install -y apache2-htpasswd >/dev/null 2>&1 || \
-                    apt-get install -y apache2-utils >/dev/null 2>&1 || \
-                    apt-get install -y httpd-tools >/dev/null 2>&1 || true
-
-                    local hpass=""
+                    apt_install apache2-htpasswd >/dev/null 2>&1 || true
                     if command -v htpasswd >/dev/null 2>&1; then
                         htpasswd -bc /etc/nginx/.htpasswd "$PROXY_AUTH_USER" "$PROXY_AUTH_PASS" >/dev/null 2>&1
                         hist "htpasswd -c /etc/nginx/.htpasswd $PROXY_AUTH_USER"
                     else
-                        hpass="$(openssl passwd -apr1 "$PROXY_AUTH_PASS" 2>/dev/null || true)"
-                        if [ -z "$hpass" ]; then
-                            hpass="$(openssl passwd -6 "$PROXY_AUTH_PASS" 2>/dev/null || true)"
-                        fi
-                        if [ -z "$hpass" ]; then
-                            hpass="$(perl -e 'my $p=shift; my $s="saltsalt"; my @c=("./".."9","A".."Z","a".."z"); srand(); my $salt=join("",map{$c[int(rand(scalar @c))]}(1..16)); print crypt($p, q($6$).$salt.q($));' "$PROXY_AUTH_PASS" 2>/dev/null || true)"
-                        fi
-                        printf '%s:%s\n' "$PROXY_AUTH_USER" "$hpass" > /etc/nginx/.htpasswd
-                        hist "openssl passwd -apr1 > /etc/nginx/.htpasswd"
+                        python3 -c 'import crypt, sys; print(sys.argv[1] + ":" + crypt.crypt(sys.argv[2], crypt.mksalt(crypt.METHOD_SHA512)))' "$PROXY_AUTH_USER" "$PROXY_AUTH_PASS" > /etc/nginx/.htpasswd
                     fi
-
                     chown root:_nginx /etc/nginx/.htpasswd 2>/dev/null || chown root:nginx /etc/nginx/.htpasswd 2>/dev/null || true
                     chmod 640 /etc/nginx/.htpasswd
                     hist "chown root:_nginx /etc/nginx/.htpasswd && chmod 640 /etc/nginx/.htpasswd"
@@ -1639,7 +1613,7 @@ EOF
             fi
         fi
 
-        # 4.3 NFS-сервер
+        # 4.3 NFS-сервер (улучшенная версия)
         set_ctx "HQ-SRV:NFS"
         if [ "$(ask_yn "Настроить NFS-сервер (Задание 3)? (д/н)" "д")" = "y" ]; then
             st_nfs="no"
@@ -1759,496 +1733,304 @@ PYEOF
         print_summary "HQ-SRV" "SSH=${st_ssh}" "SRV=${st_srv}" "RAID=${st_raid}" "NFS=${st_nfs}" "chrony=${st_chrony}" "web=${st_web}"
     }
 
-    # --- Вспомогательная функция: патч compose.yaml ---
-    patch_compose_yaml() {
-        local src="$1" dst="$2" db_img="$3" web_img="$4" ext_port="$5"
-        python3 - "$src" "$dst" "$db_img" "$web_img" "$ext_port" "$DOCKER_DB_NAME" "$DOCKER_DB_USER" "$ANSIBLE_SSH_PASS" <<'PYEOF'
-import sys, re
-
-src, dst, db_img, web_img, ext_port, db_name, db_user, db_pass = sys.argv[1:9]
-txt = open(src, 'r', encoding='utf-8', errors='replace').read()
-
-try:
-    import yaml
-    data = yaml.safe_load(txt) or {}
-except Exception:
-    # fallback простой текстовый
-    data = None
-
-if isinstance(data, dict) and isinstance(data.get('services'), dict):
-    svcs = data['services']
-    db_svc = None
-    web_svc = None
-    for k, v in svcs.items():
-        img = str((v or {}).get('image', '')).lower()
-        kn = k.lower()
-        if 'db' in kn or 'maria' in img or 'mysql' in img:
-            db_svc = k
-        if 'web' in kn or 'site' in img or 'app' in kn or 'testapp' in kn:
-            web_svc = k
-
-    if db_svc and db_img:
-        svcs[db_svc]['image'] = db_img
-    if web_svc and web_img:
-        svcs[web_svc]['image'] = web_img
-
-    def set_env(svc, pairs):
-        env = svc.get('environment')
-        if env is None:
-            env = {}
-        if isinstance(env, list):
-            d = {}
-            for item in env:
-                if isinstance(item, str) and '=' in item:
-                    k, v = item.split('=', 1)
-                    d[k] = v
-                elif isinstance(item, str):
-                    d[item] = ''
-            env = d
-        elif not isinstance(env, dict):
-            env = {}
-        for k, v in pairs.items():
-            env.setdefault(k, v)
-        svc['environment'] = env
-
-    db_env = {
-        'MARIADB_ROOT_PASSWORD': db_pass,
-        'MYSQL_ROOT_PASSWORD': db_pass,
-        'MARIADB_ALLOW_EMPTY_ROOT_PASSWORD': 'yes',
-        'MARIADB_DATABASE': db_name,
-        'MARIADB_USER': db_user,
-        'MARIADB_PASSWORD': db_pass,
-        'MYSQL_DATABASE': db_name,
-        'MYSQL_USER': db_user,
-        'MYSQL_PASSWORD': db_pass,
-    }
-    web_env = {
-        'DB_TYPE': 'mysql',
-        'DATABASE_TYPE': 'mysql',
-        'DB_ENGINE': 'mysql',
-        'DB_HOST': 'db',
-        'DB_PORT': '3306',
-        'DB_NAME': db_name,
-        'DB_USER': db_user,
-        'DB_USERNAME': db_user,
-        'DB_PASSWORD': db_pass,
-        'DB_PASS': db_pass,
-        'MYSQL_HOST': 'db',
-        'MYSQL_DATABASE': db_name,
-        'MYSQL_USER': db_user,
-        'MYSQL_PASSWORD': db_pass,
-        'DATABASE_URL': f'mysql://{db_user}:{db_pass}@db:3306/{db_name}',
-    }
-
-    if db_svc:
-        set_env(svcs[db_svc], db_env)
-    if web_svc:
-        set_env(svcs[web_svc], web_env)
-        deps = svcs[web_svc].get('depends_on')
-        if not deps and db_svc:
-            svcs[web_svc]['depends_on'] = [db_svc]
-        ports = svcs[web_svc].get('ports')
-        if not ports:
-            svcs[web_svc]['ports'] = [f'{ext_port}:{ext_port}']
-        else:
-            # Оставляем как есть, но если нет внешнего порта, добавляем
-            port_str = ' '.join(str(x) for x in ports) if isinstance(ports, list) else str(ports)
-            if ext_port not in port_str:
-                svcs[web_svc]['ports'] = [f'{ext_port}:{ext_port}']
-
-    open(dst, 'w', encoding='utf-8').write(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
-    print("PATCH_MODE=yaml")
-else:
-    # Простой текстовый fallback: добавляем env_file / переопределяем
-    print("PATCH_MODE=text")
-    open(dst, 'w', encoding='utf-8').write(txt)
-PYEOF
-    }
-
     # --- 5. BR-SRV ---
     setup_br_srv() {
         set_ctx "BR-SRV"; fix_boot_hang
         local st_ssh="skip" st_samba="skip" st_chrony="skip" st_docker="skip" st_ansible="skip"
         ensure_local_ssh_access "BR-SRV"; case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
 
-        DOMAIN=$(ask_domain "Домен AD" "$DOMAIN")
-        AD_REALM="${DOMAIN^^}"
-        AD_DOMAIN="${AD_REALM%%.*}"
-        DC_SHORT=$(ask "Короткое имя DC (этой машины)" "${DC_SHORT:-br-srv}")
-        AD_ADMIN_PASS=$(ask_secret "Пароль Administrator AD" "$AD_ADMIN_PASS")
+        DOMAIN=$(ask_domain "Домен AD" "$DOMAIN"); AD_REALM="${DOMAIN^^}"
+        AD_DOMAIN=$(ask "NetBIOS имя (Workgroup)" "$AD_DOMAIN")
+        DC_SHORT="$(hostname -s 2>/dev/null || echo "$DC_SHORT")"
+        HQ_SRV_IP=$(ask_ip "IP HQ-SRV (DNS-форвардер)" "$HQ_SRV_IP")
 
         # 5.1 Samba DC
         set_ctx "BR-SRV:SAMBA"
-        st_samba="no"
-        if apt_install task-samba-dc || rpm -q task-samba-dc >/dev/null 2>&1; then
-            systemctl stop samba smb nmb 2>/dev/null || true
-            if [ ! -f /var/lib/samba/private/sam.ldb ] && [ ! -d /var/lib/samba/private/sam.ldb.d ]; then
-                info "Инициализация домена ${AD_REALM}..."
-                rm -f /etc/samba/smb.conf
-                printf '%s\n' "$AD_ADMIN_PASS" | samba-tool domain provision \
-                    --realm="$AD_REALM" \
-                    --domain="$AD_DOMAIN" \
-                    --server-role=dc \
-                    --dns-backend=SAMBA_INTERNAL \
-                    --adminpass="$AD_ADMIN_PASS" \
-                    --option="dns forwarder = 77.88.8.7" 2>&1 | sed 's/^/  /' || true
-                hist "samba-tool domain provision --realm=$AD_REALM --domain=$AD_DOMAIN --server-role=dc --dns-backend=SAMBA_INTERNAL --adminpass=***"
+        if [ "$(ask_yn "Настроить Samba DC (политика паролей, группа, пользователи)? (д/н)" "д")" = "y" ]; then
+            st_samba="no"; local sr=1
+            if [ ! -f /var/lib/samba/private/sam.ldb ]; then
+                warn "sam.ldb не найден."
+                if [ "$(ask_yn "ВНИМАНИЕ: provision УНИЧТОЖИТ /etc/samba/smb.conf и /var/lib/samba! Продолжить? (д/н)" "н")" = "y" ]; then
+                    AD_ADMIN_PASS=$(ask_secret "Пароль $AD_ADMIN_USER" "$AD_ADMIN_PASS")
+                    hostnamectl set-hostname "${DC_SHORT}.${DOMAIN}"; echo "nameserver ${HQ_SRV_IP}" > /etc/resolv.conf
+                    if apt_install task-samba-dc; then
+                        systemctl stop samba smb nmb winbind bind named systemd-resolved 2>/dev/null || true
+                        command rm -f /etc/samba/smb.conf; command rm -rf /var/lib/samba /var/cache/samba; mkdir -p /var/lib/samba/sysvol
+                        if samba-tool domain provision --use-rfc2307 --realm="$AD_REALM" --domain="$AD_DOMAIN" --adminpass="$AD_ADMIN_PASS" --dns-backend=SAMBA_INTERNAL --server-role=dc --option="dns forwarder = ${HQ_SRV_IP}"; then
+                            command cp -f /var/lib/samba/private/krb5.conf /etc/krb5.conf
+                            apply_etcnet_dns "127.0.0.1" "$HQ_SRV_IP" ""
+                            systemctl enable --now samba; sleep 3
+                            hist "samba-tool domain provision --use-rfc2307 --interactive && systemctl enable --now samba"
+                        else err "Ошибка provision"; sr=0; fi
+                    else sr=0; fi
+                else sr=0; fi
             else
-                log "Домен Samba DC уже существует."
-            fi
-
-            # DNS на себя
-            apply_etcnet_dns "127.0.0.1" "77.88.8.7" ""
-
-            # Политика паролей
-            samba-tool domain passwordsettings set --min-pwd-length="$PWD_MIN_LEN" \
-                --lockout-threshold="$PWD_LOCKOUT_THRESHOLD" \
-                --lockout-duration="$PWD_LOCKOUT_DURATION" \
-                --lockout-observation-window="$PWD_LOCKOUT_RESET" >/dev/null 2>&1 || true
-            hist "samba-tool domain passwordsettings set --min-pwd-length=$PWD_MIN_LEN --lockout-threshold=$PWD_LOCKOUT_THRESHOLD"
-
-            # Группа hq
-            samba-tool group add "$HQ_GROUP" >/dev/null 2>&1 || true
-            # Пользователи hquserN
-            local u_idx u_name idx_end=$((HQ_USER_START + HQ_USER_COUNT - 1))
-            for u_idx in $(seq "$HQ_USER_START" "$idx_end"); do
-                u_name="${HQ_USER_PREFIX}${u_idx}"
-                if ! samba-tool user list 2>/dev/null | grep -qx "$u_name"; then
-                    samba-tool user add "$u_name" "$HQ_USER_PASS" >/dev/null 2>&1 || true
-                    samba-tool user setexpiry "$u_name" --noexpiry >/dev/null 2>&1 || true
+                if [ -f /etc/samba/smb.conf ]; then
+                    grep -Eq '^[[:space:]]*dns forwarder' /etc/samba/smb.conf \
+                        && sed -i -E "s/^[[:space:]]*dns forwarder.*/\tdns forwarder = ${HQ_SRV_IP}/" /etc/samba/smb.conf \
+                        || sed -i "/\[global\]/a \\\tdns forwarder = ${HQ_SRV_IP}" /etc/samba/smb.conf
                 fi
-                samba-tool group addmembers "$HQ_GROUP" "$u_name" >/dev/null 2>&1 || true
-            done
-            hist "samba-tool user add ${HQ_USER_PREFIX}1..${HQ_USER_PREFIX}${idx_end} && samba-tool group addmembers $HQ_GROUP"
-
-            systemctl unmask samba 2>/dev/null || true
-            systemctl enable --now samba >/dev/null 2>&1 || true
-            systemctl restart samba >/dev/null 2>&1 || true
-            sleep 2
-
-            if systemctl is-active --quiet samba && samba-tool domain level show >/dev/null 2>&1; then
-                st_samba="yes(users=${HQ_USER_COUNT},group=${HQ_GROUP})"
-                samba-tool domain passwordsettings show 2>/dev/null || true
-                samba-tool group listmembers "$HQ_GROUP" 2>/dev/null || true
-            else
-                err "Samba DC не активен!"
-                journalctl -u samba -n 25 --no-pager 2>/dev/null || true
+                systemctl stop bind named systemd-resolved 2>/dev/null || true
+                systemctl enable --now samba 2>/dev/null || true; systemctl restart samba 2>/dev/null || true; sleep 2
             fi
-        else
-            err "Не удалось установить task-samba-dc"
+
+            if [ "$sr" -eq 1 ] && [ -f /var/lib/samba/private/sam.ldb ]; then
+                PWD_MIN_LEN=$(ask_int_range "Мин. длина пароля" "$PWD_MIN_LEN" 1 64)
+                PWD_LOCKOUT_THRESHOLD=$(ask_int_range "Порог блокировки" "$PWD_LOCKOUT_THRESHOLD" 0 100)
+                PWD_LOCKOUT_DURATION=$(ask_int_range "Время блокировки (мин)" "$PWD_LOCKOUT_DURATION" 1 1440)
+                PWD_LOCKOUT_RESET=$(ask_int_range "Сброс счётчика (мин)" "$PWD_LOCKOUT_RESET" 1 1440)
+                HQ_GROUP=$(ask "Имя группы AD" "$HQ_GROUP")
+                HQ_USER_PREFIX=$(ask "Префикс пользователей" "$HQ_USER_PREFIX")
+                HQ_USER_START=$(ask_int_range "Начальный номер" "$HQ_USER_START" 0 1000)
+                HQ_USER_COUNT=$(ask_int_range "Количество пользователей" "$HQ_USER_COUNT" 1 100)
+                HQ_USER_PASS=$(ask_secret "Пароль пользователей" "$HQ_USER_PASS")
+
+                samba-tool domain passwordsettings set --min-pwd-length="$PWD_MIN_LEN" --account-lockout-threshold="$PWD_LOCKOUT_THRESHOLD" --account-lockout-duration="$PWD_LOCKOUT_DURATION" --reset-account-lockout-after="$PWD_LOCKOUT_RESET" || err "Ошибка политики паролей"
+                samba-tool group list 2>/dev/null | grep -qx "$HQ_GROUP" || samba-tool group add "$HQ_GROUP"
+                hist "samba-tool group add $HQ_GROUP"
+
+                local idx="$HQ_USER_START" end_i=$((HQ_USER_START+HQ_USER_COUNT-1)) un
+                while [ "$idx" -le "$end_i" ]; do
+                    un="${HQ_USER_PREFIX}${idx}"
+                    samba-tool user show "$un" >/dev/null 2>&1 || { samba-tool user create "$un" "$HQ_USER_PASS" || err "Не создан $un"; hist "samba-tool user create $un"; }
+                    samba-tool user enable "$un" >/dev/null 2>&1 || true
+                    samba-tool user setexpiry "$un" --noexpiry >/dev/null 2>&1 || true
+                    samba-tool group addmembers "$HQ_GROUP" "$un" >/dev/null 2>&1 || true
+                    idx=$((idx+1))
+                done
+
+                apply_etcnet_dns "127.0.0.1" "$HQ_SRV_IP" ""
+                host -t A "hq-srv.${DOMAIN}" 127.0.0.1 >/dev/null 2>&1 || samba-tool dns add 127.0.0.1 "$DOMAIN" hq-srv A "$HQ_SRV_IP" -U "${AD_ADMIN_USER}%${AD_ADMIN_PASS}" >/dev/null 2>&1 || true
+
+                local mems; mems="$(samba-tool group listmembers "$HQ_GROUP" 2>/dev/null || true)"
+                local -a miss=()
+                idx="$HQ_USER_START"
+                while [ "$idx" -le "$end_i" ]; do un="${HQ_USER_PREFIX}${idx}"; grep -qx "$un" <<< "$mems" || miss+=("$un"); idx=$((idx+1)); done
+                [ "${#miss[@]}" -eq 0 ] && { log "Пользователи подтверждены в '$HQ_GROUP'"; st_samba="yes"; } || err "Отсутствуют в '$HQ_GROUP': ${miss[*]}"
+            fi
         fi
 
         # 5.2 Chrony
         set_ctx "BR-SRV"
-        if [ "$(ask_yn "Настроить chrony-клиент на BR-SRV? (д/н)" "д")" = "y" ]; then
+        if [ "$(ask_yn "Настроить chrony-клиент на BR-SRV (Задание 4)? (д/н)" "д")" = "y" ]; then
             ISP_NTP_IP=$(ask_ip "IP NTP-сервера ISP" "$ISP_NTP_IP")
             setup_chrony_client "$ISP_NTP_IP" && st_chrony="yes" || st_chrony="no"
         fi
 
-        # 5.3 Docker testapp
+        # 5.3 Docker
         set_ctx "BR-SRV:DOCKER"
-        if [ "$(ask_yn "Развернуть Docker testapp из Additional.iso (Задание 6)? (д/н)" "д")" = "y" ]; then
+        if [ "$(ask_yn "Развернуть Docker-приложение из Additional.iso (Задание 6)? (д/н)" "д")" = "y" ]; then
             st_docker="no"
             if preflight_iso_check docker; then
-                apt_install docker-engine docker 2>/dev/null || true
-                systemctl enable --now docker >/dev/null 2>&1 || true
-                systemctl restart docker >/dev/null 2>&1 || true
-
-                if [ "$(ask_yn "Загрузить образы *.tar из Additional.iso? (д/н)" "д")" = "y" ]; then
-                    local tarf
-                    while read -r tarf; do
-                        [ -n "$tarf" ] || continue
-                        info "docker load -i $tarf"
-                        docker load -i "$tarf" 2>&1 | sed 's/^/  /' || warn "Не удалось загрузить $tarf"
-                        hist "docker load -i $tarf"
-                    done < <(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname '*.tar' -o -iname '*.tar.gz' -o -iname '*.tgz' \) 2>/dev/null)
+                DOCKER_PROJECT=$(ask "Имя проекта Docker" "$DOCKER_PROJECT")
+                DOCKER_DIR=$(ask "Каталог Docker" "/root/${DOCKER_PROJECT}")
+                DOCKER_PORT=$(ask_port "Внешний порт приложения" "$DOCKER_PORT")
+                local dok=1; local -a limgs=()
+                apt_install docker-engine docker-compose-v2 || dok=0
+                [ "$dok" -eq 1 ] && { systemctl enable --now docker || dok=0; hist "systemctl enable --now docker"; }
+                if [ "$dok" -eq 1 ]; then
+                    mkdir -p "$DOCKER_DIR"; [ -d "${ISO_MOUNT}/docker" ] && command cp -a "${ISO_MOUNT}/docker/." "$DOCKER_DIR/"
+                    local -a ftars=(); local tf lo iname
+                    mapfile -t ftars < <(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname '*.tar' -o -iname '*.tar.gz' -o -iname '*.tgz' -o -iname '*.ta' \) 2>/dev/null)
+                    for tf in "${ftars[@]}"; do
+                        if lo="$(docker load -i "$tf" 2>&1)"; then
+                            echo "$lo"; iname="$(awk '/Loaded image:/{print $3}' <<< "$lo")"; [ -n "$iname" ] && limgs+=("$iname")
+                            hist "docker load -i $(basename "$tf")"
+                        else err "Ошибка docker load $tf"; dok=0; break; fi
+                    done
                 fi
 
-                # Определяем имена загруженных образов
-                local db_img="" web_img=""
-                while read -r repo_tag; do
-                    [ -n "$repo_tag" ] || continue
-                    local low="${repo_tag,,}"
-                    case "$low" in
-                        *maria*|*mysql*) [ -z "$db_img" ] && db_img="$repo_tag" ;;
-                        *site*|*testapp*|*web*) [ -z "$web_img" ] && web_img="$repo_tag" ;;
-                    esac
-                done < <(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null)
-
-                [ -z "$db_img" ] && db_img="mariadb:latest"
-                [ -z "$web_img" ] && web_img="site:latest"
-
-                DOCKER_DIR=$(ask "Каталог проекта Docker" "$DOCKER_DIR")
-                mkdir -p "$DOCKER_DIR"
-                DOCKER_DB_NAME=$(ask "Имя БД для Docker" "$DOCKER_DB_NAME")
-                DOCKER_DB_USER=$(ask "Пользователь БД для Docker" "$DOCKER_DB_USER")
-                DOCKER_PORT=$(ask_port "Внешний порт testapp" "$DOCKER_PORT")
-
-                local comp_file="$DOCKER_DIR/compose.yaml"
-                local need_autogen=0
-                if [ "$ISO_ALLOW_AUTOGEN_COMPOSE" -eq 1 ] || [ -z "$ISO_FOUND_COMPOSE" ]; then
-                    need_autogen=1
-                elif [ -f "$ISO_FOUND_COMPOSE" ]; then
-                    command cp -f "$ISO_FOUND_COMPOSE" "$comp_file"
-                    hist "cp $ISO_FOUND_COMPOSE $comp_file"
-                else
-                    need_autogen=1
-                fi
-
-                # Определяем внутренний порт web по EXPOSE образа
-                local inner_port="$DOCKER_PORT"
-                local exposed=""
-                exposed="$(docker image inspect "$web_img" --format '{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}' 2>/dev/null || true)"
-                if [ -n "$exposed" ]; then
-                    local first_exp
-                    first_exp="$(awk '{print $1}' <<< "$exposed")"
-                    first_exp="${first_exp%/*}"
-                    if validate_port "$first_exp"; then
-                        inner_port="$first_exp"
-                    fi
-                fi
-                info "Образы: DB=$db_img, WEB=$web_img (внутренний порт web: $inner_port -> внешний $DOCKER_PORT)"
-
-                if [ "$need_autogen" -eq 1 ]; then
-                    cat > "$comp_file" <<EOF
-services:
-  db:
-    image: ${db_img}
-    restart: unless-stopped
-    environment:
-      MARIADB_ROOT_PASSWORD: "${ANSIBLE_SSH_PASS}"
-      MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "yes"
-      MARIADB_DATABASE: "${DOCKER_DB_NAME}"
-      MARIADB_USER: "${DOCKER_DB_USER}"
-      MARIADB_PASSWORD: "${ANSIBLE_SSH_PASS}"
-      MYSQL_ROOT_PASSWORD: "${ANSIBLE_SSH_PASS}"
-      MYSQL_DATABASE: "${DOCKER_DB_NAME}"
-      MYSQL_USER: "${DOCKER_DB_USER}"
-      MYSQL_PASSWORD: "${ANSIBLE_SSH_PASS}"
-  web:
-    image: ${web_img}
-    restart: unless-stopped
-    depends_on:
-      - db
-    environment:
-      DB_TYPE: "mysql"
-      DATABASE_TYPE: "mysql"
-      DB_ENGINE: "mysql"
-      DB_HOST: "db"
-      DB_PORT: "3306"
-      DB_NAME: "${DOCKER_DB_NAME}"
-      DB_USER: "${DOCKER_DB_USER}"
-      DB_USERNAME: "${DOCKER_DB_USER}"
-      DB_PASSWORD: "${ANSIBLE_SSH_PASS}"
-      DB_PASS: "${ANSIBLE_SSH_PASS}"
-      MYSQL_HOST: "db"
-      MYSQL_DATABASE: "${DOCKER_DB_NAME}"
-      MYSQL_USER: "${DOCKER_DB_USER}"
-      MYSQL_PASSWORD: "${ANSIBLE_SSH_PASS}"
-      DATABASE_URL: "mysql://${DOCKER_DB_USER}:${ANSIBLE_SSH_PASS}@db:3306/${DOCKER_DB_NAME}"
-    ports:
-      - "${DOCKER_PORT}:${inner_port}"
-EOF
-                    hist "nano $comp_file"
-                else
-                    # Патчим compose из ISO
-                    local tmp_comp="${comp_file}.tmp"
-                    patch_compose_yaml "$comp_file" "$tmp_comp" "$db_img" "$web_img" "$DOCKER_PORT"
-                    command mv -f "$tmp_comp" "$comp_file"
-                    # Гарантируем, что порт и env есть даже при text fallback
-                    if ! grep -q 'MARIADB_ROOT_PASSWORD' "$comp_file"; then
-                        warn "Compose не содержит MARIADB_ROOT_PASSWORD - перегенерируем безопасный compose.yaml"
-                        cat > "$comp_file" <<EOF
-services:
-  db:
-    image: ${db_img}
-    restart: unless-stopped
-    environment:
-      MARIADB_ROOT_PASSWORD: "${ANSIBLE_SSH_PASS}"
-      MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "yes"
-      MARIADB_DATABASE: "${DOCKER_DB_NAME}"
-      MARIADB_USER: "${DOCKER_DB_USER}"
-      MARIADB_PASSWORD: "${ANSIBLE_SSH_PASS}"
-  web:
-    image: ${web_img}
-    restart: unless-stopped
-    depends_on:
-      - db
-    environment:
-      DB_TYPE: "mysql"
-      DB_HOST: "db"
-      DB_PORT: "3306"
-      DB_NAME: "${DOCKER_DB_NAME}"
-      DB_USER: "${DOCKER_DB_USER}"
-      DB_PASSWORD: "${ANSIBLE_SSH_PASS}"
-    ports:
-      - "${DOCKER_PORT}:${inner_port}"
-EOF
-                    fi
-                    hist "nano $comp_file"
-                fi
-
-                if has_docker_compose; then
-                    local comp_out=""
-                    if docker compose version >/dev/null 2>&1; then
-                        (cd "$DOCKER_DIR" && docker compose -f "$comp_file" down 2>/dev/null || true)
-                        comp_out="$(cd "$DOCKER_DIR" && docker compose -f "$comp_file" up -d 2>&1)"
-                        hist "cd $DOCKER_DIR && docker compose -f $comp_file up -d"
-                    else
-                        (cd "$DOCKER_DIR" && docker-compose -f "$comp_file" down 2>/dev/null || true)
-                        comp_out="$(cd "$DOCKER_DIR" && docker-compose -f "$comp_file" up -d 2>&1)"
-                        hist "cd $DOCKER_DIR && docker-compose -f $comp_file up -d"
-                    fi
-                    printf '%s\n' "$comp_out" | sed 's/^/  /'
-
-                    # Если первый запуск не удался (db ещё инициализируется) - retry
-                    sleep 4
-                    if docker compose version >/dev/null 2>&1; then
-                        (cd "$DOCKER_DIR" && docker compose -f "$comp_file" up -d --remove-orphans 2>&1) | sed 's/^/  /' || true
-                    else
-                        (cd "$DOCKER_DIR" && docker-compose -f "$comp_file" up -d --remove-orphans 2>&1) | sed 's/^/  /' || true
-                    fi
-
-                    sleep 3
-                    local run_cnt
-                    run_cnt="$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')"
-                    if [ "${run_cnt:-0}" -ge 2 ]; then
-                        log "Docker: запущено контейнеров: ${run_cnt}"
-                        if curl -fsS -m 5 "http://127.0.0.1:${DOCKER_PORT}/" >/dev/null 2>&1; then
-                            st_docker="yes(port=${DOCKER_PORT})"
-                        else
-                            warn "Контейнеры запущены, но HTTP :${DOCKER_PORT} не отвечает сразу (возможно, БД ещё стартует)."
-                            sleep 5
-                            if curl -fsS -m 5 "http://127.0.0.1:${DOCKER_PORT}/" >/dev/null 2>&1; then
-                                st_docker="yes(port=${DOCKER_PORT})"
-                            else
-                                st_docker="partial(containers=${run_cnt})"
+                if [ "$dok" -eq 1 ]; then
+                    if [ -n "$ISO_FOUND_COMPOSE" ] && [ -f "$ISO_FOUND_COMPOSE" ]; then
+                        command cp -f "$ISO_FOUND_COMPOSE" "${DOCKER_DIR}/compose.yaml"
+                        hist "cp $ISO_FOUND_COMPOSE ${DOCKER_DIR}/compose.yaml"
+                    elif [ "$ISO_ALLOW_AUTOGEN_COMPOSE" -eq 1 ]; then
+                        local img_s="" img_d="" im
+                        if [ "${#limgs[@]}" -gt 0 ]; then
+                            for im in "${limgs[@]}"; do
+                                case "${im,,}" in *maria*|*mysql*|*postgres*) [ -z "$img_d" ] && img_d="$im" ;; *) img_s="$im" ;; esac
+                            done
+                        fi
+                        docker images
+                        img_s=$(ask "Образ веб-приложения" "${img_s:-site:latest}")
+                        img_d=$(ask "Образ СУБД" "${img_d:-postgres:latest}")
+                        local smeta iprt="80"
+                        smeta="$(docker image inspect "$img_s" --format 'PORTS={{json .Config.ExposedPorts}} CMD={{json .Config.Cmd}}' 2>/dev/null || true)"
+                        local dp
+                        dp="$(docker image inspect "$img_s" --format '{{range $k,$v := .Config.ExposedPorts}}{{$k}} {{end}}' 2>/dev/null | awk '{sub(/\/.*/,"",$1); print $1}' || true)"
+                        [[ "$dp" =~ ^[0-9]+$ ]] || dp="80"
+                        iprt="$dp"
+                        local acfg="postgres" ddbt="postgres"
+                        if [ -f "${DOCKER_DIR}/db.py" ]; then
+                            if grep -qiE 'pymysql|mysql\.connector|mysql' "${DOCKER_DIR}/db.py" 2>/dev/null; then
+                                acfg="mysql"; ddbt="mysql"
                             fi
                         fi
-                    else
-                        err "Не все контейнеры запущены (${run_cnt:-0}/2)"
-                        docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null || true
-                        if docker compose version >/dev/null 2>&1; then
-                            (cd "$DOCKER_DIR" && docker compose -f "$comp_file" logs --tail=30 2>&1) | sed 's/^/  /' || true
+                        DOCKER_DB_NAME=$(ask "Имя БД" "$DOCKER_DB_NAME")
+                        DOCKER_DB_USER=$(ask "Пользователь БД" "$DOCKER_DB_USER")
+
+                        local db_env=""
+                        if [ "$acfg" = "mysql" ]; then
+                            db_env=$'      MYSQL_ROOT_PASSWORD: P@ssw0rd\n      MYSQL_DATABASE: '"${DOCKER_DB_NAME}"$'\n      MYSQL_USER: '"${DOCKER_DB_USER}"$'\n      MYSQL_PASSWORD: P@ssw0rd'
                         else
-                            (cd "$DOCKER_DIR" && docker-compose -f "$comp_file" logs --tail=30 2>&1) | sed 's/^/  /' || true
+                            db_env=$'      POSTGRES_DB: '"${DOCKER_DB_NAME}"$'\n      POSTGRES_USER: '"${DOCKER_DB_USER}"$'\n      POSTGRES_PASSWORD: P@ssw0rd'
+                        fi
+
+                        cat > "${DOCKER_DIR}/compose.yaml" <<EOF
+services:
+  web:
+    image: ${img_s}
+    ports:
+      - "${DOCKER_PORT}:${iprt}"
+    depends_on:
+      - db
+    environment:
+      DB_HOST: db
+      DB_NAME: ${DOCKER_DB_NAME}
+      DB_USER: ${DOCKER_DB_USER}
+      DB_PASSWORD: P@ssw0rd
+      DB_PORT: 3306
+    restart: unless-stopped
+  db:
+    image: ${img_d}
+    environment:
+${db_env}
+    restart: unless-stopped
+EOF
+                        hist "nano ${DOCKER_DIR}/compose.yaml"
+                    else
+                        err "compose.yaml не найден и автогенерация отключена"; dok=0
+                    fi
+                fi
+
+                if [ "$dok" -eq 1 ]; then
+                    cd "$DOCKER_DIR" || dok=0
+                    if [ "$dok" -eq 1 ]; then
+                        if docker compose up -d 2>&1; then
+                            hist "cd ${DOCKER_DIR} && docker compose up -d"
+                            sleep 4
+                            local all_run; all_run="$(docker compose ps --status running --format '{{.Name}}' 2>/dev/null | wc -l)"
+                            local svc_cnt; svc_cnt="$(docker compose ps -q 2>/dev/null | wc -l)"
+                            if [ "$all_run" -ge 1 ] && [ "$all_run" -ge "$svc_cnt" ]; then
+                                log "Docker-приложение запущено ($all_run/$svc_cnt контейнеров)."
+                                if curl -fsS -m 5 "http://127.0.0.1:${DOCKER_PORT}/" >/dev/null 2>&1; then
+                                    st_docker="yes(port=${DOCKER_PORT})"
+                                else
+                                    err "HTTP не отвечает на 127.0.0.1:${DOCKER_PORT}"; st_docker="no"
+                                fi
+                            else
+                                err "Не все контейнеры запущены ($all_run/$svc_cnt)"; docker compose logs --tail=20 2>/dev/null
+                            fi
+                        else
+                            err "Ошибка docker compose up -d"; dok=0
                         fi
                     fi
-                else
-                    # Fallback без compose: docker run
-                    info "docker compose недоступен - запускаю контейнеры через docker run..."
-                    docker rm -f testapp-db testapp-web 2>/dev/null || true
-                    docker network create testapp-net >/dev/null 2>&1 || true
-                    docker run -d --name testapp-db --network testapp-net --restart unless-stopped \
-                        -e MARIADB_ROOT_PASSWORD="$ANSIBLE_SSH_PASS" \
-                        -e MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=yes \
-                        -e MARIADB_DATABASE="$DOCKER_DB_NAME" \
-                        -e MARIADB_USER="$DOCKER_DB_USER" \
-                        -e MARIADB_PASSWORD="$ANSIBLE_SSH_PASS" \
-                        "$db_img" 2>&1 | sed 's/^/  /' || true
-                    sleep 5
-                    docker run -d --name testapp-web --network testapp-net --restart unless-stopped \
-                        -p "${DOCKER_PORT}:${inner_port}" \
-                        -e DB_TYPE=mysql -e DATABASE_TYPE=mysql -e DB_ENGINE=mysql \
-                        -e DB_HOST=testapp-db -e DB_PORT=3306 \
-                        -e DB_NAME="$DOCKER_DB_NAME" -e DB_USER="$DOCKER_DB_USER" \
-                        -e DB_PASSWORD="$ANSIBLE_SSH_PASS" -e DB_PASS="$ANSIBLE_SSH_PASS" \
-                        -e MYSQL_HOST=testapp-db -e MYSQL_DATABASE="$DOCKER_DB_NAME" \
-                        -e MYSQL_USER="$DOCKER_DB_USER" -e MYSQL_PASSWORD="$ANSIBLE_SSH_PASS" \
-                        "$web_img" 2>&1 | sed 's/^/  /' || true
-                    sleep 3
-                    local run_cnt
-                    run_cnt="$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')"
-                    [ "${run_cnt:-0}" -ge 2 ] && st_docker="yes(run,port=${DOCKER_PORT})" || err "docker run: контейнеров ${run_cnt:-0}/2"
                 fi
             fi
         fi
 
-        # 5.4 Ansible
+        # 5.4 Ansible (на BR-SRV, управляет HQ-SRV, HQ-RTR, BR-RTR, HQ-CLI)
         set_ctx "BR-SRV:ANSIBLE"
-        if [ "$(ask_yn "Настроить Ansible на BR-SRV (Задание 5)? (д/н)" "д")" = "y" ]; then
+        if [ "$(ask_yn "Настроить Ansible на BR-SRV для управления узлами (Задание 5)? (д/н)" "д")" = "y" ]; then
             st_ansible="no"
-            apt_install ansible sshpass python3 openssh-clients || true
-            mkdir -p "$ANSIBLE_DIR"
-            ANSIBLE_KEY=$(ask "Путь к приватному SSH-ключу Ansible" "$ANSIBLE_KEY")
-            ANSIBLE_SSH_PASS=$(ask_secret "Пароль SSH-пользователей (Ansible)" "$ANSIBLE_SSH_PASS")
+            if apt_install ansible sshpass >/dev/null 2>&1 || apt-get install -y ansible sshpass >/dev/null 2>&1; then
+                mkdir -p "$ANSIBLE_DIR" "$ANSIBLE_DIR/roles" "$(dirname "$ANSIBLE_KEY")"
+                chmod 700 "$(dirname "$ANSIBLE_KEY")"
 
-            if [ ! -f "$ANSIBLE_KEY" ]; then
-                mkdir -p "$(dirname "$ANSIBLE_KEY")"; chmod 700 "$(dirname "$ANSIBLE_KEY")"
-                ssh-keygen -t rsa -b 2048 -N "" -f "$ANSIBLE_KEY" -q
-                hist "ssh-keygen -t rsa -b 2048 -N '' -f $ANSIBLE_KEY -q"
-            fi
-            chmod 600 "$ANSIBLE_KEY"; chmod 644 "${ANSIBLE_KEY}.pub" 2>/dev/null || true
+                # Ключ для Ansible
+                if [ ! -f "$ANSIBLE_KEY" ]; then
+                    ssh-keygen -t ed25519 -N "" -f "$ANSIBLE_KEY" -C "ansible@br-srv" >/dev/null 2>&1 || \
+                        ssh-keygen -t rsa -b 2048 -N "" -f "$ANSIBLE_KEY" -C "ansible@br-srv" >/dev/null 2>&1
+                    hist "ssh-keygen -t ed25519 -N '' -f $ANSIBLE_KEY"
+                fi
+                chmod 600 "$ANSIBLE_KEY"; chmod 644 "${ANSIBLE_KEY}.pub" 2>/dev/null || true
 
-            cat > "${ANSIBLE_DIR}/ansible.cfg" <<EOF
+                # Параметры узлов
+                USER_HQ_SRV=$(ask "SSH-пользователь на HQ-SRV" "$USER_HQ_SRV")
+                SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
+                USER_HQ_RTR=$(ask "SSH-пользователь на HQ-RTR" "$USER_HQ_RTR")
+                SSH_PORT_HQ_RTR=$(ask_port "SSH-порт HQ-RTR" "$SSH_PORT_HQ_RTR")
+                USER_BR_RTR=$(ask "SSH-пользователь на BR-RTR" "$USER_BR_RTR")
+                SSH_PORT_BR_RTR=$(ask_port "SSH-порт BR-RTR" "$SSH_PORT_BR_RTR")
+                USER_HQ_CLI=$(ask "SSH-пользователь на HQ-CLI" "$USER_HQ_CLI")
+                SSH_PORT_HQ_CLI=$(ask_port "SSH-порт HQ-CLI" "$SSH_PORT_HQ_CLI")
+
+                # /etc/ansible/hosts
+                cat > "${ANSIBLE_DIR}/hosts" <<EOF
+[all:vars]
+ansible_ssh_common_args='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
+ansible_ssh_private_key_file=${ANSIBLE_KEY}
+ansible_python_interpreter=/usr/bin/python3
+
+[routers]
+hq-rtr ansible_host=${HQ_RTR_EXT_IP} ansible_port=${SSH_PORT_HQ_RTR} ansible_user=${USER_HQ_RTR}
+br-rtr ansible_host=${BR_RTR_EXT_IP} ansible_port=${SSH_PORT_BR_RTR} ansible_user=${USER_BR_RTR}
+
+[servers]
+hq-srv ansible_host=${HQ_SRV_IP} ansible_port=${SSH_PORT_HQ_SRV} ansible_user=${USER_HQ_SRV}
+
+[clients]
+hq-cli ansible_host=${HQ_CLI_IP} ansible_port=${SSH_PORT_HQ_CLI} ansible_user=${USER_HQ_CLI}
+
+[all:children]
+routers
+servers
+clients
+EOF
+                hist "nano ${ANSIBLE_DIR}/hosts"
+
+                # ansible.cfg
+                cat > "${ANSIBLE_DIR}/ansible.cfg" <<EOF
 [defaults]
 inventory = ${ANSIBLE_DIR}/hosts
 host_key_checking = False
-deprecation_warnings = False
-command_warnings = False
 retry_files_enabled = False
+deprecation_warnings = False
 interpreter_python = auto_silent
-
-[ssh_connection]
-ssh_args = -o ControlMaster=auto -o ControlPersist=60s -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
 EOF
-            hist "nano ${ANSIBLE_DIR}/ansible.cfg"
+                hist "nano ${ANSIBLE_DIR}/ansible.cfg"
 
-            cat > "${ANSIBLE_DIR}/hosts" <<EOF
-[hq]
-hq-srv ansible_host=${HQ_SRV_IP} ansible_port=${SSH_PORT_HQ_SRV} ansible_user=${USER_HQ_SRV}
-hq-cli ansible_host=${HQ_CLI_IP} ansible_port=${SSH_PORT_HQ_CLI} ansible_user=${USER_HQ_CLI}
-hq-rtr ansible_host=${HQ_RTR_EXT_IP} ansible_port=${SSH_PORT_HQ_RTR} ansible_user=${USER_HQ_RTR}
+                # Раздаём публичный ключ на узлы через sshpass
+                local -a targets=(
+                    "${USER_HQ_SRV}@${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}"
+                    "${USER_HQ_RTR}@${HQ_RTR_EXT_IP}:${SSH_PORT_HQ_RTR}"
+                    "${USER_BR_RTR}@${BR_RTR_EXT_IP}:${SSH_PORT_BR_RTR}"
+                    "${USER_HQ_CLI}@${HQ_CLI_IP}:${SSH_PORT_HQ_CLI}"
+                )
+                local pub_key; pub_key="$(cat "${ANSIBLE_KEY}.pub" 2>/dev/null || true)"
+                local tgt u h p
+                for tgt in "${targets[@]}"; do
+                    IFS='@' read -r u rest <<< "$tgt"
+                    h="${rest%%:*}"; p="${rest##*:}"
+                    if [ -z "$pub_key" ]; then warn "Публичный ключ Ansible не найден — пропускаю $tgt"; continue; fi
+                    info "Копирую ключ на ${u}@${h}:${p}..."
+                    if sshpass -p "$ANSIBLE_SSH_PASS" ssh-copy-id -i "${ANSIBLE_KEY}.pub" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$p" "${u}@${h}" >/dev/null 2>&1; then
+                        log "Ключ установлен на ${u}@${h}"
+                    else
+                        # Фолбэк — вручную через ssh + mkdir/append
+                        if sshpass -p "$ANSIBLE_SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$p" "${u}@${h}" \
+                            "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && grep -qxF '${pub_key}' ~/.ssh/authorized_keys || echo '${pub_key}' >> ~/.ssh/authorized_keys" >/dev/null 2>&1; then
+                            log "Ключ установлен вручную на ${u}@${h}"
+                        else
+                            err "Не удалось установить ключ на ${u}@${h}:${p}"
+                        fi
+                    fi
+                    hist "ssh-copy-id -i ${ANSIBLE_KEY}.pub -p $p ${u}@${h}"
+                done
 
-[br]
-br-rtr ansible_host=${BR_RTR_EXT_IP} ansible_port=${SSH_PORT_BR_RTR} ansible_user=${USER_BR_RTR}
-
-[all:vars]
-ansible_ssh_pass=${ANSIBLE_SSH_PASS}
-ansible_ssh_private_key_file=${ANSIBLE_KEY}
-ansible_python_interpreter=/usr/bin/python3
-EOF
-            hist "nano ${ANSIBLE_DIR}/hosts"
-
-            # Копируем ключ на узлы
-            local -a nodes=(
-                "${USER_HQ_SRV}@${HQ_SRV_IP}:${SSH_PORT_HQ_SRV}"
-                "${USER_HQ_CLI}@${HQ_CLI_IP}:${SSH_PORT_HQ_CLI}"
-                "${USER_HQ_RTR}@${HQ_RTR_EXT_IP}:${SSH_PORT_HQ_RTR}"
-                "${USER_BR_RTR}@${BR_RTR_EXT_IP}:${SSH_PORT_BR_RTR}"
-            )
-            local nd nuser nip nport
-            for nd in "${nodes[@]}"; do
-                nuser="${nd%%@*}"; nip="${nd#*@}"; nip="${nip%%:*}"
-                nport="$(awk -F'@' '{print $2}' <<< "$nd" | awk -F':' '{print $2}')"
-                [ -z "$nport" ] && nport=22
-                info "Копирование SSH-ключа на ${nuser}@${nip}:${nport}..."
-                if command -v sshpass >/dev/null 2>&1; then
-                    sshpass -p "$ANSIBLE_SSH_PASS" ssh-copy-id -f \
-                        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                        -i "${ANSIBLE_KEY}.pub" -p "$nport" "${nuser}@${nip}" >/dev/null 2>&1 || \
-                    sshpass -p "$ANSIBLE_SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                        -p "$nport" "${nuser}@${nip}" \
-                        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" \
-                        < "${ANSIBLE_KEY}.pub" >/dev/null 2>&1 || true
+                # Проверка доступности
+                info "Проверка ansible ping..."
+                local ping_out; ping_out="$(ANSIBLE_CONFIG="${ANSIBLE_DIR}/ansible.cfg" ansible all -m ping 2>&1 || true)"
+                if grep -q '"ping": "pong"' <<< "$ping_out"; then
+                    local up_cnt; up_cnt="$(grep -c '"ping": "pong"' <<< "$ping_out" || echo 0)"
+                    log "Ansible: узлов доступно — ${up_cnt}"
+                    st_ansible="yes(${up_cnt}/4)"
+                else
+                    err "Ansible ping не прошёл. Вывод:"; printf '%s\n' "$ping_out" | head -n 30
+                    st_ansible="no"
                 fi
-            done
-            hist "ssh-copy-id для 4 узлов Ansible"
-
-            local an_out=""
-            an_out="$(cd "$ANSIBLE_DIR" && ansible all -m ping 2>&1 || true)"
-            printf '%s\n' "$an_out" | sed 's/^/  /'
-            hist "cd $ANSIBLE_DIR && ansible all -m ping"
-            if grep -q 'pong' <<< "$an_out" && ! grep -q 'UNREACHABLE' <<< "$an_out"; then
-                st_ansible="yes(4/4)"
-            elif grep -q 'pong' <<< "$an_out"; then
-                local pong_cnt
-                pong_cnt="$(grep -c 'pong' <<< "$an_out" || true)"
-                st_ansible="partial(${pong_cnt}/4)"
-                warn "Ansible: не все узлы ответили pong (${pong_cnt}/4). HQ-CLI может быть настроен позже."
             else
-                st_ansible="no"
-                err "Ansible ping не прошёл."
+                err "Не удалось установить ansible/sshpass"
             fi
         fi
 
@@ -2259,73 +2041,83 @@ EOF
     # --- 6. HQ-CLI ---
     setup_hq_cli() {
         set_ctx "HQ-CLI"; fix_boot_hang
-        local st_ssh="skip" st_chrony="skip" st_nfs="skip" st_browser="skip" st_domain="skip" st_sudo="skip"
+        local st_ssh="skip" st_chrony="skip" st_nfs="skip" st_browser="skip" st_domain="skip" st_sudo="skip" st_memo="no"
         ensure_local_ssh_access "HQ-CLI"; case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
 
-        DOMAIN=$(ask_domain "Домен AD" "$DOMAIN")
-        AD_REALM="${DOMAIN^^}"
-        DC_SHORT=$(ask "Короткое имя DC" "${DC_SHORT:-br-srv}")
-        AD_ADMIN_USER=$(ask "AD администратор" "$AD_ADMIN_USER")
-        AD_ADMIN_PASS=$(ask_secret "Пароль администратора AD" "$AD_ADMIN_PASS")
+        DOMAIN=$(ask_domain "Домен AD" "$DOMAIN"); AD_REALM="${DOMAIN^^}"; AD_DOMAIN="${AD_REALM%%.*}"
+        DC_SHORT=$(ask "Короткое имя DC" "$DC_SHORT")
+        HQ_SRV_IP=$(ask_ip "IP HQ-SRV (DNS-сервер)" "$HQ_SRV_IP")
+        BR_SRV_IP=$(ask_ip "IP BR-SRV (DC)" "$BR_SRV_IP")
 
-        # 6.1 Chrony
-        set_ctx "HQ-CLI:CHRONY"
+        # 6.1 DNS на HQ-CLI (через HQ-SRV)
+        set_ctx "HQ-CLI:DNS"
+        apply_etcnet_dns "$HQ_SRV_IP" "77.88.8.7" ""
+        getent ahostsv4 "${DC_SHORT}.${DOMAIN}" >/dev/null 2>&1 && log "DNS резолвит ${DC_SHORT}.${DOMAIN}." || warn "DNS не резолвит ${DC_SHORT}.${DOMAIN}."
+
+        # 6.2 Chrony
+        set_ctx "HQ-CLI"
         if [ "$(ask_yn "Настроить chrony-клиент на HQ-CLI (Задание 4)? (д/н)" "д")" = "y" ]; then
             ISP_NTP_IP=$(ask_ip "IP NTP-сервера ISP" "$ISP_NTP_IP")
             setup_chrony_client "$ISP_NTP_IP" && st_chrony="yes" || st_chrony="no"
         fi
 
-        # 6.2 NFS-клиент
+        # 6.3 NFS-клиент
         set_ctx "HQ-CLI:NFS"
-        if [ "$(ask_yn "Настроить NFS-клиент (автомонтирование ${CLI_NFS_MOUNT}) (Задание 3)? (д/н)" "д")" = "y" ]; then
+        if [ "$(ask_yn "Смонтировать NFS-шару с HQ-SRV (Задание 3)? (д/н)" "д")" = "y" ]; then
             st_nfs="no"
-            HQ_SRV_IP=$(ask_ip "IP HQ-SRV" "$HQ_SRV_IP")
-            NFS_EXPORT_DIR=$(ask "Каталог экспорта NFS на HQ-SRV" "$NFS_EXPORT_DIR")
+            NFS_EXPORT_DIR=$(ask "Каталог экспорта на HQ-SRV" "${RAID_MOUNT}/nfs")
             CLI_NFS_MOUNT=$(ask "Точка монтирования на HQ-CLI" "$CLI_NFS_MOUNT")
-            apt_install nfs-clients nfs-utils rpcbind || true
-            mkdir -p "$CLI_NFS_MOUNT"
-            sed -i "\|[[:space:]]${CLI_NFS_MOUNT}[[:space:]]|d" /etc/fstab 2>/dev/null || true
-            printf '%s:%s %s nfs4 defaults,_netdev,noauto 0 0\n' "$HQ_SRV_IP" "$NFS_EXPORT_DIR" "$CLI_NFS_MOUNT" >> /etc/fstab
-            hist "nano /etc/fstab"
-            systemctl enable --now rpcbind >/dev/null 2>&1 || true
-            if mount "$CLI_NFS_MOUNT" 2>/dev/null || mount -t nfs4 "${HQ_SRV_IP}:${NFS_EXPORT_DIR}" "$CLI_NFS_MOUNT" 2>/dev/null; then
-                log "NFS смонтирован в ${CLI_NFS_MOUNT} (автомонтирование в fstab настроено)."
-                st_nfs="yes(${CLI_NFS_MOUNT})"
-            else
-                warn "Сейчас NFS не смонтирован (возможно, HQ-SRV ещё не готов). fstab настроен, примонтируется при обращении."
-                st_nfs="yes(fstab)"
-            fi
-        fi
 
-        # 6.3 Яндекс Браузер
-        set_ctx "HQ-CLI:BROWSER"
-        if [ "$(ask_yn "Установить Яндекс Браузер на HQ-CLI (Задание 9)? (д/н)" "д")" = "y" ]; then
-            if is_browser_installed "$BROWSER_PKG"; then
-                st_browser="yes(already)"
-                log "Браузер уже установлен."
-            else
-                if apt_install yandex-browser-stable 2>/dev/null || apt_install yandex-browser 2>/dev/null; then
-                    if is_browser_installed "$BROWSER_PKG"; then
-                        st_browser="yes"
-                        log "Яндекс Браузер установлен."
+            if apt_install nfs-clients nfs-utils >/dev/null 2>&1 || apt_install nfs-clients >/dev/null 2>&1; then
+                # Проверим доступность экспорта
+                if showmount -e "$HQ_SRV_IP" 2>/dev/null | grep -qF "$NFS_EXPORT_DIR"; then
+                    mkdir -p "$CLI_NFS_MOUNT"
+                    sed -i "\|[[:space:]]${CLI_NFS_MOUNT}[[:space:]]|d" /etc/fstab 2>/dev/null || true
+                    echo "${HQ_SRV_IP}:${NFS_EXPORT_DIR} ${CLI_NFS_MOUNT} nfs defaults,_netdev 0 0" >> /etc/fstab
+                    hist "nano /etc/fstab"
+                    mount "$CLI_NFS_MOUNT" 2>/dev/null || mount -t nfs "${HQ_SRV_IP}:${NFS_EXPORT_DIR}" "$CLI_NFS_MOUNT" 2>/dev/null || true
+                    if mountpoint -q "$CLI_NFS_MOUNT"; then
+                        log "NFS-шара смонтирована: ${HQ_SRV_IP}:${NFS_EXPORT_DIR} -> ${CLI_NFS_MOUNT}"
+                        st_nfs="yes"
                     else
-                        st_browser="no"
+                        err "NFS-шара не смонтирована"
                     fi
                 else
-                    st_browser="no"
-                    err "Не удалось установить Яндекс Браузер из репозитория."
+                    err "showmount не видит экспорт ${NFS_EXPORT_DIR} на ${HQ_SRV_IP}. Проверьте exportfs на HQ-SRV."
                 fi
             fi
         fi
 
-        # 6.4 Ввод в домен + PAM + sudoers
-        set_ctx "HQ-CLI:DOMAIN"
-        if [ "$(ask_yn "Ввести HQ-CLI в домен ${DOMAIN} и настроить вход/ sudo (Задание 1)? (д/н)" "д")" = "y" ]; then
-            apt_install task-auth-ad-sssd samba-winbind samba-winbind-clients krb5-workstation 2>/dev/null || \
-            apt_install task-auth-ad-sssd samba-winbind-clients 2>/dev/null || true
+        # 6.4 Установка браузера
+        set_ctx "HQ-CLI:BROWSER"
+        if [ "$(ask_yn "Установить браузер ($BROWSER_PKG)? (д/н)" "д")" = "y" ]; then
+            st_browser="no"
+            if is_browser_installed "$BROWSER_PKG"; then
+                log "Браузер уже установлен."; st_browser="yes"
+            else
+                if apt_install yandex-browser-stable 2>/dev/null || \
+                   apt_install yandex-browser 2>/dev/null || \
+                   apt_install chromium 2>/dev/null; then
+                    sleep 1
+                    if is_browser_installed "$BROWSER_PKG"; then
+                        log "Браузер установлен."; st_browser="yes"
+                    else
+                        warn "Браузер установлен, но проверка не подтверждает."; st_browser="warn"
+                    fi
+                else
+                    err "Не удалось установить браузер"
+                fi
+            fi
+        fi
 
-            if [ ! -s /etc/krb5.conf ] || ! grep -q "$AD_REALM" /etc/krb5.conf 2>/dev/null; then
-                cat > /etc/krb5.conf <<EOF
+        # 6.5 Вхождение в домен + чистый PAM
+        set_ctx "HQ-CLI:DOMAIN"
+        if [ "$(ask_yn "Ввести HQ-CLI в домен ${DOMAIN} (SSSD/Winbind + чистый PAM)? (д/н)" "д")" = "y" ]; then
+            st_domain="no"
+            disable_krb5_popup
+
+            # Приводим /etc/krb5.conf
+            cat > /etc/krb5.conf <<EOF
 [libdefaults]
     default_realm = ${AD_REALM}
     dns_lookup_realm = false
@@ -2344,142 +2136,130 @@ EOF
     .${DOMAIN} = ${AD_REALM}
     ${DOMAIN} = ${AD_REALM}
 EOF
-                hist "nano /etc/krb5.conf"
-            fi
+            hist "nano /etc/krb5.conf"
 
-            apply_etcnet_dns "${DC_SHORT}.${DOMAIN}" "77.88.8.7" ""
-
+            # Проверим, введена ли машина в домен
             local joined=0
-            if net ads testjoin >/dev/null 2>&1; then
+            if command -v net >/dev/null 2>&1 && net ads testjoin >/dev/null 2>&1; then
                 joined=1
-                log "Машина уже в домене ${DOMAIN}."
-            else
-                info "Ввод в домен ${AD_REALM}..."
-                if printf '%s\n' "$AD_ADMIN_PASS" | net ads join -U "${AD_ADMIN_USER}%${AD_ADMIN_PASS}" 2>&1 | sed 's/^/  /'; then
-                    joined=1
-                    hist "net ads join -U ${AD_ADMIN_USER}%***"
-                else
-                    warn "net ads join вернул ошибку, пробую realm join..."
-                    if printf '%s\n' "$AD_ADMIN_PASS" | realm join -U "${AD_ADMIN_USER}" "$AD_REALM" 2>&1 | sed 's/^/  /'; then
-                        joined=1
-                        hist "realm join -U ${AD_ADMIN_USER} ${AD_REALM}"
+            fi
+            if [ "$joined" -eq 0 ]; then
+                if apt_install samba-winbind samba-winbind-clients task-auth-ad-sssd sssd sssd-ad sssd-krb5 sssd-tools >/dev/null 2>&1 || true; then
+                    info "Ввожу машину в домен ${AD_REALM}..."
+                    if net ads join -U "${AD_ADMIN_USER}%${AD_ADMIN_PASS}" 2>/dev/null; then
+                        log "Машина введена в домен."
+                        hist "net ads join -U ${AD_ADMIN_USER}"
+                    else
+                        warn "net ads join вернул ошибку — пробую через realm/sssd."
                     fi
                 fi
+            else
+                log "Машина уже в домене."
             fi
 
-            if [ "$joined" -eq 1 ] && ensure_ad_daemon_ready "${HQ_USER_PREFIX}${HQ_USER_START}"; then
+            # Запуск аутентификации (SSSD → фолбэк Winbind с чистым PAM)
+            if ensure_ad_daemon_ready; then
                 st_domain="yes"
             else
                 st_domain="no"
             fi
 
-            # Sudo для группы hq: cat, grep, id
-            set_ctx "HQ-CLI:SUDO"
-            SUDO_CMDS=$(ask "Разрешённые sudo-команды для группы ${HQ_GROUP}" "$SUDO_CMDS")
-            local cmd_entry cmd_list="" IFS_OLD="$IFS"
-            IFS=','; for cmd_entry in $SUDO_CMDS; do
-                cmd_entry="${cmd_entry//[[:space:]]/}"
-                [ -z "$cmd_entry" ] && continue
-                local pth1="/usr/bin/${cmd_entry}" pth2="/bin/${cmd_entry}"
-                cmd_list+="${pth1}, ${pth2}, "
-            done; IFS="$IFS_OLD"
-            cmd_list="${cmd_list%, }"
-            if [ -n "$cmd_list" ]; then
-                cat > "/etc/sudoers.d/99-${HQ_GROUP}-sudo" <<EOF
-Cmnd_Alias HQ_CMDS = ${cmd_list}
-%${HQ_GROUP} ALL=(ALL) NOPASSWD: HQ_CMDS
-EOF
-                chmod 0440 "/etc/sudoers.d/99-${HQ_GROUP}-sudo"
-                hist "nano /etc/sudoers.d/99-${HQ_GROUP}-sudo"
-                if visudo -cf "/etc/sudoers.d/99-${HQ_GROUP}-sudo" >/dev/null 2>&1; then
-                    st_sudo="yes(${SUDO_CMDS})"
-                    log "Sudoers для группы ${HQ_GROUP} настроен: ${SUDO_CMDS}"
-                else
-                    st_sudo="no(syntax)"
-                    err "Ошибка синтаксиса sudoers!"
-                fi
+            # Включаем вход доменных пользователей в GDM/LightDM (если есть)
+            if [ -f /etc/sddm.conf ]; then
+                grep -q '^\[Users\]' /etc/sddm.conf || echo "[Users]" >> /etc/sddm.conf
+                grep -q '^MinimumUid=' /etc/sddm.conf && sed -i 's/^MinimumUid=.*/MinimumUid=1000/' /etc/sddm.conf || echo "MinimumUid=1000" >> /etc/sddm.conf
             fi
-
-            disable_krb5_popup
+            if [ -f /etc/gdm/custom.conf ]; then
+                grep -q 'AllowRoot' /etc/gdm/custom.conf || sed -i '/\[security\]/a AllowRoot=false' /etc/gdm/custom.conf 2>/dev/null || true
+            fi
         fi
 
-        print_client_cheatsheet | tee /root/HQ-CLI-MEMO.txt
-        hist "cat /root/HQ-CLI-MEMO.txt"
+        # 6.6 Sudoers для группы hq
+        set_ctx "HQ-CLI:SUDOERS"
+        if [ "$(ask_yn "Настроить sudo для группы '${HQ_GROUP}' (Задание 3 п.4)? (д/н)" "д")" = "y" ]; then
+            st_sudo="no"
+            HQ_GROUP=$(ask "Имя доменной группы" "$HQ_GROUP")
+            SUDO_CMDS=$(ask "Разрешённые команды (через запятую)" "$SUDO_CMDS")
+            SUDO_NOPASSWD=$(ask_yn "Разрешить без пароля (NOPASSWD)? (д/н)" "н")
 
-        save_profile; flush_clean_history
-        print_summary "HQ-CLI" "SSH=${st_ssh}" "chrony=${st_chrony}" "nfs=${st_nfs}" "browser=${st_browser}" "domain=${st_domain}" "sudo=${st_sudo}"
-    }
+            local -a cmd_arr=(); local IFS_old="$IFS"; IFS=','; read -ra cmd_arr <<< "$SUDO_CMDS"; IFS="$IFS_old"
+            local cmd_list=""; local c
+            for c in "${cmd_arr[@]}"; do
+                c="${c#"${c%%[![:space:]]*}"}"; c="${c%"${c##*[![:space:]]}"}"
+                [ -z "$c" ] && continue
+                local cpath; cpath="$(command -v "$c" 2>/dev/null || echo "/usr/bin/$c")"
+                [ -z "$cmd_list" ] && cmd_list="$cpath" || cmd_list="${cmd_list}, ${cpath}"
+            done
+            [ -z "$cmd_list" ] && cmd_list="/usr/bin/cat, /usr/bin/grep, /usr/bin/id"
 
-    # --- 7. HQ-CLI: починка домена/sudo ---
-    setup_hq_cli_sudo() {
-        set_ctx "HQ-CLI-SUDO"
-        DOMAIN=$(ask_domain "Домен AD" "$DOMAIN")
-        AD_REALM="${DOMAIN^^}"
-        DC_SHORT=$(ask "Короткое имя DC" "${DC_SHORT:-br-srv}")
-        HQ_GROUP=$(ask "Группа AD" "$HQ_GROUP")
-        SUDO_CMDS=$(ask "Команды sudo для группы ${HQ_GROUP}" "$SUDO_CMDS")
+            local sudoers_file="/etc/sudoers.d/90-${HQ_GROUP}-domain"
+            local prefix="%${HQ_GROUP}"
+            # Проверяем, что доменная группа видна в NSS
+            if getent group "$HQ_GROUP" >/dev/null 2>&1; then
+                prefix="%${HQ_GROUP}"
+            else
+                prefix="%${AD_DOMAIN,,}\\\\${HQ_GROUP}"
+            fi
 
-        ensure_ad_daemon_ready "${HQ_USER_PREFIX}${HQ_USER_START}"
-        local st_dom=$?
-
-        local cmd_entry cmd_list="" IFS_OLD="$IFS"
-        IFS=','; for cmd_entry in $SUDO_CMDS; do
-            cmd_entry="${cmd_entry//[[:space:]]/}"
-            [ -z "$cmd_entry" ] && continue
-            cmd_list+="/usr/bin/${cmd_entry}, /bin/${cmd_entry}, "
-        done; IFS="$IFS_OLD"
-        cmd_list="${cmd_list%, }"
-        cat > "/etc/sudoers.d/99-${HQ_GROUP}-sudo" <<EOF
-Cmnd_Alias HQ_CMDS = ${cmd_list}
-%${HQ_GROUP} ALL=(ALL) NOPASSWD: HQ_CMDS
+            if [ "$SUDO_NOPASSWD" = "y" ]; then
+                cat > "$sudoers_file" <<EOF
+# Sudo для доменной группы ${HQ_GROUP}
+${prefix} ALL=(ALL) NOPASSWD: ${cmd_list}
 EOF
-        chmod 0440 "/etc/sudoers.d/99-${HQ_GROUP}-sudo"
-        hist "nano /etc/sudoers.d/99-${HQ_GROUP}-sudo"
-        visudo -cf "/etc/sudoers.d/99-${HQ_GROUP}-sudo" >/dev/null 2>&1 && st_sudo="yes" || st_sudo="no"
+            else
+                cat > "$sudoers_file" <<EOF
+# Sudo для доменной группы ${HQ_GROUP}
+${prefix} ALL=(ALL) ${cmd_list}
+EOF
+            fi
+            chmod 0440 "$sudoers_file"; hist "nano ${sudoers_file}"
+            if visudo -cf "$sudoers_file" >/dev/null 2>&1; then
+                log "Sudoers для '${HQ_GROUP}' настроен."; st_sudo="yes"
+            else
+                err "visudo не подтвердил ${sudoers_file}"; st_sudo="no"
+            fi
+        fi
 
-        print_client_cheatsheet | tee /root/HQ-CLI-MEMO.txt
-        hist "cat /root/HQ-CLI-MEMO.txt"
+        # 6.7 Памятка
+        set_ctx "HQ-CLI:MEMO"
+        if [ "$(ask_yn "Показать и сохранить памятку для клиента? (д/н)" "д")" = "y" ]; then
+            st_memo="yes"
+            print_client_cheatsheet | tee /root/HQ-CLI-MEMO.txt
+            chmod 600 /root/HQ-CLI-MEMO.txt
+            hist "cat > /root/HQ-CLI-MEMO.txt"
+            log "Памятка сохранена в /root/HQ-CLI-MEMO.txt"
+        fi
 
         save_profile; flush_clean_history
-        print_summary "HQ-CLI-SUDO" "domain=$([ "$st_dom" -eq 0 ] && echo yes || echo no)" "sudo=${st_sudo}"
+        print_summary "HQ-CLI" "SSH=${st_ssh}" "chrony=${st_chrony}" "NFS=${st_nfs}" "browser=${st_browser}" "domain=${st_domain}" "sudo=${st_sudo}" "memo=${st_memo}"
     }
 
-    # --- Меню ---
-    detect_environment
+    # --- Точка входа ---
+    # >>> НОВОЕ: русская локаль устанавливается первой
     setup_russian_locale
+
+    # Автодетект среды
+    detect_environment
+
+    # >>> НОВОЕ: установка зависимостей Модуля 2
     install_module2_deps
 
-    local choice=""
-    while true; do
-        printf '\n'
-        cat <<'EOF'
-============================================================
-                 МОДУЛЬ 2 - МЕНЮ
-============================================================
-  1. ISP
-  2. HQ-RTR
-  3. BR-RTR
-  4. HQ-SRV
-  5. BR-SRV
-  6. HQ-CLI
-  7. HQ-CLI: починить домен / PAM / sudo
-  0. Выход
-============================================================
-EOF
-        printf 'Выбор [0-7]: '
-        read -r choice || break
-        case "$choice" in
-            1) setup_isp ;;
-            2) setup_hq_rtr ;;
-            3) setup_br_rtr ;;
-            4) setup_hq_srv ;;
-            5) setup_br_srv ;;
-            6) setup_hq_cli ;;
-            7) setup_hq_cli_sudo ;;
-            0) break ;;
-            *) echo "Неверный ввод." ;;
-        esac
-    done
+    # План настройки
+    preview_machine "${DETECTED_ROLE:-NODE}"
+
+    case "${DETECTED_ROLE:-}" in
+        ISP)     setup_isp ;;
+        HQ-RTR)  setup_hq_rtr ;;
+        BR-RTR)  setup_br_rtr ;;
+        HQ-SRV)  setup_hq_srv ;;
+        BR-SRV)  setup_br_srv ;;
+        HQ-CLI)  setup_hq_cli ;;
+        *)       err "Не удалось определить роль машины. Запустите вручную или проверьте hostname." ;;
+    esac
+
+    save_profile
+    flush_clean_history
+    log "Модуль 2 завершён."
 }
 
 mod2_main "$@"
