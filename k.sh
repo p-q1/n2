@@ -859,7 +859,7 @@ mod2_main() {
             echo "  [Detected: ${HQ_DETECTED_DBMS^^} — ${HQ_DETECTED_DBMS_REASON}]"
             echo "  1) MariaDB    (default ALT Linux / MySQL-compatible)"
             echo "  2) PostgreSQL (postgres / postgresql-server)"
-            echo "  3) MySQL      (MySQL-server / MariaDB drop-in)"
+            echo "  3) MySQL      (MySQL-server)"
             echo "  4) SQLite     (sqlite3 file database)"
             local db_choice=""
             while true; do
@@ -1026,6 +1026,8 @@ mod2_main() {
     local ISO_MOUNT="/mnt/iso"
     local ISO_FOUND_COMPOSE="" ISO_FOUND_INDEX="" ISO_FOUND_DUMP="" ISO_FOUND_LOGO=""
     local -a MDB_CONN_ARGS=(-u root)
+    local MDB_CLI="mariadb"
+    local MDB_ADMIN="mariadb-admin"
 
     ensure_local_ssh_ready() {
         local ssh_user="$1" ssh_port="$2" ssh_pass="${3:-P@ssw0rd}" add_sudo="${4:-y}"
@@ -1140,16 +1142,13 @@ EOF
         [ "$added" -eq 1 ] && apt-get update >/dev/null 2>&1 || true
     }
 
-    # Resolve concrete ALT Linux PostgreSQL server package (avoids virtual package ambiguity in apt-rpm)
+    # Resolve concrete ALT Linux PostgreSQL server & client packages (avoids virtual package ambiguity)
     install_alt_postgres_pkgs() {
         apt-get update >/dev/null 2>&1 || true
-        if apt-get install -y postgresql-server postgresql >/dev/null 2>&1; then
-            return 0
-        fi
         local pg_srv_pkg="" pg_cli_pkg="" cand_pg
         pg_srv_pkg="$(apt-cache search '^postgresql[0-9]+-server$' 2>/dev/null | awk '{print $1}' | sort -V | tail -n 1 || true)"
         if [ -z "$pg_srv_pkg" ]; then
-            for cand_pg in postgresql17-server postgresql16-server postgresql15-server postgresql14-server postgresql13-server; do
+            for cand_pg in postgresql18-server postgresql17-server postgresql16-server postgresql15-server postgresql14-server postgresql13-server; do
                 if apt-cache show "$cand_pg" >/dev/null 2>&1; then
                     pg_srv_pkg="$cand_pg"
                     break
@@ -1159,6 +1158,9 @@ EOF
         if [ -n "$pg_srv_pkg" ]; then
             pg_cli_pkg="${pg_srv_pkg%-server}"
             apt-get install -y "$pg_srv_pkg" "$pg_cli_pkg" >/dev/null 2>&1 || apt-get install -y "$pg_srv_pkg" >/dev/null 2>&1 || true
+        else
+            apt-get install -y postgresql16-server postgresql16 >/dev/null 2>&1 || \
+            apt-get install -y postgresql17-server postgresql17 >/dev/null 2>&1 || true
         fi
     }
 
@@ -1179,13 +1181,13 @@ EOF
             ROLE_PKGS=(mdadm e2fsprogs nfs-server nfs-utils rpcbind chrony apache2 bind-utils)
             case "$HQ_DBMS" in
                 mariadb)
-                    ROLE_PKGS+=(mariadb-server)
+                    ROLE_PKGS+=(mariadb-server mariadb-client)
                     ;;
                 postgresql)
-                    ROLE_PKGS+=(postgresql)
+                    # Concrete postgresql<N>-server & postgresql<N> are installed by install_alt_postgres_pkgs
                     ;;
                 mysql)
-                    ROLE_PKGS+=(MySQL-server)
+                    ROLE_PKGS+=(MySQL-server MySQL-client)
                     ;;
                 sqlite)
                     ROLE_PKGS+=(sqlite3)
@@ -1331,39 +1333,73 @@ EOF
         local waited=0 sock_path=""
         MDB_CONN_ARGS=(-u root)
 
+        if command -v mariadb >/dev/null 2>&1; then
+            MDB_CLI="mariadb"
+        elif command -v mysql >/dev/null 2>&1; then
+            MDB_CLI="mysql"
+        else
+            apt-get install -y mariadb-client >/dev/null 2>&1 || apt-get install -y MySQL-client >/dev/null 2>&1 || true
+            if command -v mariadb >/dev/null 2>&1; then
+                MDB_CLI="mariadb"
+            elif command -v mysql >/dev/null 2>&1; then
+                MDB_CLI="mysql"
+            else
+                TASK_ERR="neither mariadb nor mysql client binary is installed"
+                return 1
+            fi
+        fi
+
+        if command -v mariadb-admin >/dev/null 2>&1; then
+            MDB_ADMIN="mariadb-admin"
+        elif command -v mysqladmin >/dev/null 2>&1; then
+            MDB_ADMIN="mysqladmin"
+        else
+            MDB_ADMIN=""
+        fi
+
         if [ ! -d /var/lib/mysql/mysql ]; then
             mkdir -p /var/lib/mysql
             if command -v mariadb-install-db >/dev/null 2>&1; then
-                mariadb-install-db --user=mysql --datadir=/var/lib/mysql || true
+                mariadb-install-db --user=mysql --datadir=/var/lib/mysql </dev/null >/dev/null 2>&1 || true
             elif command -v mysql_install_db >/dev/null 2>&1; then
-                mysql_install_db --user=mysql --datadir=/var/lib/mysql || true
+                mysql_install_db --user=mysql --datadir=/var/lib/mysql </dev/null >/dev/null 2>&1 || true
+            elif command -v mysqld >/dev/null 2>&1; then
+                mysqld --initialize-insecure --user=mysql --datadir=/var/lib/mysql </dev/null >/dev/null 2>&1 || true
             fi
         fi
         mkdir -p /var/lib/mysql /var/run/mysqld /var/log/mysqld
-        chown -R mysql:mysql /var/lib/mysql /var/run/mysqld /var/log/mysqld || true
-        systemctl enable --now mysqld || systemctl enable --now mariadb || true
-        systemctl restart mysqld || systemctl restart mariadb || true
+        chown -R mysql:mysql /var/lib/mysql /var/run/mysqld /var/log/mysqld 2>/dev/null || true
+        systemctl enable --now mysqld >/dev/null 2>&1 || systemctl enable --now mariadb >/dev/null 2>&1 || true
+        systemctl restart mysqld >/dev/null 2>&1 || systemctl restart mariadb >/dev/null 2>&1 || true
 
-        while [ "$waited" -lt 20 ]; do
-            if mariadb-admin -u root ping >/dev/null 2>&1 || mysqladmin -u root ping >/dev/null 2>&1; then
+        while [ "$waited" -lt 25 ]; do
+            if [ -n "$MDB_ADMIN" ] && "$MDB_ADMIN" -u root ping >/dev/null 2>&1; then
+                MDB_CONN_ARGS=(-u root)
+                return 0
+            fi
+            if "$MDB_CLI" -u root -e "SELECT 1;" >/dev/null 2>&1; then
                 MDB_CONN_ARGS=(-u root)
                 return 0
             fi
             for sock_path in /var/lib/mysql/mysql.sock /var/run/mysqld/mysqld.sock /run/mysqld/mysqld.sock /tmp/mysql.sock; do
-                if [ -S "$sock_path" ] && mariadb-admin -u root --socket="$sock_path" ping >/dev/null 2>&1; then
-                    MDB_CONN_ARGS=(-u root "--socket=${sock_path}")
-                    [ "$sock_path" != "/var/lib/mysql/mysql.sock" ] && [ ! -e /var/lib/mysql/mysql.sock ] && ln -sf "$sock_path" /var/lib/mysql/mysql.sock || true
-                    return 0
+                if [ -S "$sock_path" ]; then
+                    if { [ -n "$MDB_ADMIN" ] && "$MDB_ADMIN" -u root --socket="$sock_path" ping >/dev/null 2>&1; } || \
+                       "$MDB_CLI" -u root --socket="$sock_path" -e "SELECT 1;" >/dev/null 2>&1; then
+                        MDB_CONN_ARGS=(-u root "--socket=${sock_path}")
+                        [ "$sock_path" != "/var/lib/mysql/mysql.sock" ] && [ ! -e /var/lib/mysql/mysql.sock ] && ln -sf "$sock_path" /var/lib/mysql/mysql.sock || true
+                        return 0
+                    fi
                 fi
             done
-            if mariadb-admin -u root -h 127.0.0.1 --protocol=tcp ping >/dev/null 2>&1; then
+            if { [ -n "$MDB_ADMIN" ] && "$MDB_ADMIN" -u root -h 127.0.0.1 --protocol=tcp ping >/dev/null 2>&1; } || \
+               "$MDB_CLI" -u root -h 127.0.0.1 --protocol=tcp -e "SELECT 1;" >/dev/null 2>&1; then
                 MDB_CONN_ARGS=(-u root -h 127.0.0.1 --protocol=tcp)
                 return 0
             fi
             sleep 1
             waited=$((waited + 1))
         done
-        TASK_ERR="MariaDB/MySQL socket/daemon did not respond within 20s"
+        TASK_ERR="${HQ_DBMS_LABEL} socket/daemon did not respond within 25s"
         return 1
     }
 
@@ -1396,7 +1432,7 @@ EOF
             initdb_bin="$(find_pg_bin initdb || true)"
         fi
         if [ -z "$initdb_bin" ]; then
-            TASK_ERR="PostgreSQL initdb binary not found (check postgresql16-server / postgresql17-server in apt repo)"
+            TASK_ERR="PostgreSQL initdb binary not found (install postgresql16-server / postgresql17-server)"
             return 1
         fi
 
@@ -1408,26 +1444,17 @@ EOF
         chown -R postgres:postgres /var/lib/pgsql /var/run/postgresql 2>/dev/null || true
         chmod 750 /var/lib/pgsql 2>/dev/null || true
 
+        # Initialize directly with initdb --auth=trust </dev/null (never call interactive postgresql-initdb!)
         local init_err=""
         if [ ! -f "${pg_data}/PG_VERSION" ]; then
             command rm -rf "$pg_data"
             mkdir -p "$pg_data"
             chown postgres:postgres "$pg_data"
             chmod 700 "$pg_data"
-
-            if [ -x /usr/sbin/postgresql-initdb ]; then
-                init_err="$(/usr/sbin/postgresql-initdb 2>&1 || true)"
-            fi
-            if [ ! -f "${pg_data}/PG_VERSION" ] && [ -x /etc/init.d/postgresql ]; then
-                init_err="$(/etc/init.d/postgresql initdb 2>&1 || true)"
-            fi
-            if [ ! -f "${pg_data}/PG_VERSION" ]; then
-                command rm -rf "${pg_data:?}"/*
-                if command -v runuser >/dev/null 2>&1; then
-                    init_err="$(runuser -u postgres -- "$initdb_bin" -D "$pg_data" --encoding=UTF8 --locale=C 2>&1 || true)"
-                else
-                    init_err="$(su -s /bin/sh postgres -c "'$initdb_bin' -D '$pg_data' --encoding=UTF8 --locale=C" 2>&1 || true)"
-                fi
+            if command -v runuser >/dev/null 2>&1; then
+                init_err="$(runuser -u postgres -- "$initdb_bin" -D "$pg_data" --encoding=UTF8 --locale=C --auth=trust </dev/null 2>&1 || true)"
+            else
+                init_err="$(su -s /bin/sh postgres -c "'$initdb_bin' -D '$pg_data' --encoding=UTF8 --locale=C --auth=trust" </dev/null 2>&1 || true)"
             fi
         fi
 
@@ -1467,19 +1494,19 @@ EOF
 
         if ! systemctl is-active --quiet postgresql 2>/dev/null && [ -n "$pgctl_bin" ]; then
             if command -v runuser >/dev/null 2>&1; then
-                runuser -u postgres -- "$pgctl_bin" -D "$pg_data" -l /var/lib/pgsql/pgstartup.log start >/dev/null 2>&1 || true
+                runuser -u postgres -- "$pgctl_bin" -D "$pg_data" -l /var/lib/pgsql/pgstartup.log start </dev/null >/dev/null 2>&1 || true
             else
-                su -s /bin/sh postgres -c "'$pgctl_bin' -D '$pg_data' -l /var/lib/pgsql/pgstartup.log start" >/dev/null 2>&1 || true
+                su -s /bin/sh postgres -c "'$pgctl_bin' -D '$pg_data' -l /var/lib/pgsql/pgstartup.log start" </dev/null >/dev/null 2>&1 || true
             fi
         fi
 
         while [ "$waited" -lt 20 ]; do
             if command -v runuser >/dev/null 2>&1; then
-                if runuser -u postgres -- "$psql_bin" -tAc "SELECT 1" >/dev/null 2>&1; then
+                if runuser -u postgres -- "$psql_bin" -tAc "SELECT 1" </dev/null >/dev/null 2>&1; then
                     return 0
                 fi
             else
-                if su -s /bin/sh postgres -c "'$psql_bin' -tAc 'SELECT 1'" >/dev/null 2>&1; then
+                if su -s /bin/sh postgres -c "'$psql_bin' -tAc 'SELECT 1'" </dev/null >/dev/null 2>&1; then
                     return 0
                 fi
             fi
@@ -2406,6 +2433,41 @@ open(dst_path, 'w', encoding='utf-8').write(''.join(result))
 PYSQLCONV
     }
 
+    install_alt_php_for_dbms() {
+        local dbms_kind="$1"
+        local mod_pkg="" php_ver="" cand_mod
+        for cand_mod in apache2-mod_php8.3 apache2-mod_php8.2 apache2-mod_php8.1 apache2-mod_php8; do
+            if apt-cache show "$cand_mod" >/dev/null 2>&1; then
+                mod_pkg="$cand_mod"
+                break
+            fi
+        done
+        [ -z "$mod_pkg" ] && mod_pkg="apache2-mod_php8.2"
+        apt-get install -y "$mod_pkg" >/dev/null 2>&1 || true
+
+        php_ver="$(rpm -qa 2>/dev/null | grep -oE '^apache2-mod_php[0-9]+(\.[0-9]+)?' | head -n 1 | sed 's/^apache2-mod_//' || true)"
+        [ -z "$php_ver" ] && php_ver="${mod_pkg#apache2-mod_}"
+
+        local ext_pkg
+        case "$dbms_kind" in
+            postgresql)
+                for ext_pkg in "${php_ver}-pgsql" "${php_ver}-pdo" "${php_ver}-pdo_pgsql"; do
+                    apt-get install -y "$ext_pkg" >/dev/null 2>&1 || true
+                done
+                ;;
+            sqlite)
+                for ext_pkg in "${php_ver}-sqlite3" "${php_ver}-pdo" "${php_ver}-pdo_sqlite"; do
+                    apt-get install -y "$ext_pkg" >/dev/null 2>&1 || true
+                done
+                ;;
+            *)
+                for ext_pkg in "${php_ver}-mysqlnd-mysqli" "${php_ver}-mysqli" "${php_ver}-mysqlnd" "${php_ver}-pdo_mysql"; do
+                    apt-get install -y "$ext_pkg" >/dev/null 2>&1 || true
+                done
+                ;;
+        esac
+    }
+
     task_hq_srv_web() {
         mount_iso_source "$HQ_ISO_PATH" || return 1
         ISO_FOUND_INDEX="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'index.php' -o -iname 'index.ph*' \) 2>/dev/null | head -n 1 || true)"
@@ -2416,24 +2478,7 @@ PYSQLCONV
             return 1
         fi
 
-        local ps
-        case "$HQ_DBMS" in
-            postgresql)
-                for ps in "apache2-mod_php8.3 php8.3-pgsql php8.3-pdo_pgsql" "apache2-mod_php8.2 php8.2-pgsql php8.2-pdo_pgsql" "apache2-mod_php8.1 php8.1-pgsql php8.1-pdo_pgsql" "apache2-mod_php8 php8-pgsql"; do
-                    apt-get install -y $ps >/dev/null 2>&1 && break
-                done
-                ;;
-            sqlite)
-                for ps in "apache2-mod_php8.3 php8.3-pdo_sqlite php8.3-sqlite3" "apache2-mod_php8.2 php8.2-pdo_sqlite php8.2-sqlite3" "apache2-mod_php8.1 php8.1-pdo_sqlite php8.1-sqlite3" "apache2-mod_php8 php8-pdo_sqlite"; do
-                    apt-get install -y $ps >/dev/null 2>&1 && break
-                done
-                ;;
-            *)
-                for ps in "apache2-mod_php8.3 php8.3-mysqlnd-mysqli" "apache2-mod_php8.2 php8.2-mysqlnd-mysqli" "apache2-mod_php8.1 php8.1-mysqlnd-mysqli" "apache2-mod_php8 php8-mysqlnd-mysqli"; do
-                    apt-get install -y $ps >/dev/null 2>&1 && break
-                done
-                ;;
-        esac
+        install_alt_php_for_dbms "$HQ_DBMS"
 
         local web_src web_root="/var/www/html" wf
         web_src="$(dirname "$ISO_FOUND_INDEX")"
@@ -2459,7 +2504,8 @@ PYSQLCONV
                 ensure_mariadb_running || return 1
 
                 local sp="${HQ_DB_PASS//\'/\'\'}"
-                if ! mariadb "${MDB_CONN_ARGS[@]}" <<SQL
+                local sql_err=""
+                if ! sql_err="$("$MDB_CLI" "${MDB_CONN_ARGS[@]}" 2>&1 <<SQL
 CREATE DATABASE IF NOT EXISTS \`${HQ_DB_NAME}\`;
 CREATE USER IF NOT EXISTS '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${sp}';
 ALTER USER '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${sp}';
@@ -2469,17 +2515,26 @@ ALTER USER '${HQ_DB_USER}'@'127.0.0.1' IDENTIFIED BY '${sp}';
 GRANT ALL PRIVILEGES ON \`${HQ_DB_NAME}\`.* TO '${HQ_DB_USER}'@'127.0.0.1';
 FLUSH PRIVILEGES;
 SQL
-                then
-                    TASK_ERR="${HQ_DBMS_LABEL} user/database creation failed"
+)"; then
+                    sql_err="$(tr '\n' ' ' <<< "$sql_err" | head -c 140)"
+                    TASK_ERR="${HQ_DBMS_LABEL} user/database creation failed${sql_err:+ ($sql_err)}"
                     return 1
                 fi
+
+                # Prefer mysql_native_password on MySQL 8.0 for maximum PHP mysqli compatibility (best-effort)
+                "$MDB_CLI" "${MDB_CONN_ARGS[@]}" >/dev/null 2>&1 <<SQL || true
+ALTER USER '${HQ_DB_USER}'@'localhost' IDENTIFIED WITH mysql_native_password BY '${sp}';
+ALTER USER '${HQ_DB_USER}'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY '${sp}';
+FLUSH PRIVILEGES;
+SQL
 
                 local cdump
                 cdump="$(mktemp /tmp/mod2_dump_XXXXXX.sql)"
                 sed -E -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' -e '/^[[:space:]]*USE[[:space:]]+`?[a-zA-Z0-9_-]+`?[[:space:]]*;/Id' "$ISO_FOUND_DUMP" > "$cdump"
-                if ! mariadb "${MDB_CONN_ARGS[@]}" "$HQ_DB_NAME" < "$cdump"; then
+                if ! sql_err="$("$MDB_CLI" "${MDB_CONN_ARGS[@]}" "$HQ_DB_NAME" < "$cdump" 2>&1)"; then
                     command rm -f "$cdump"
-                    TASK_ERR="SQL dump import into $HQ_DB_NAME failed"
+                    sql_err="$(tr '\n' ' ' <<< "$sql_err" | head -c 140)"
+                    TASK_ERR="SQL dump import into $HQ_DB_NAME failed${sql_err:+ ($sql_err)}"
                     return 1
                 fi
                 command rm -f "$cdump"
@@ -2510,15 +2565,15 @@ END
 \$\$;
 SQL
                 chmod 644 "$pg_role_sql"
-                if ! runuser -u postgres -- "$psql_cmd" -v ON_ERROR_STOP=1 -f "$pg_role_sql" >/dev/null 2>&1; then
+                if ! runuser -u postgres -- "$psql_cmd" -v ON_ERROR_STOP=1 -f "$pg_role_sql" </dev/null >/dev/null 2>&1; then
                     command rm -f "$pg_role_sql"
                     TASK_ERR="PostgreSQL role ${HQ_DB_USER} creation failed"
                     return 1
                 fi
                 command rm -f "$pg_role_sql"
 
-                if ! runuser -u postgres -- "$psql_cmd" -tAc "SELECT 1 FROM pg_database WHERE datname='${HQ_DB_NAME}'" 2>/dev/null | grep -q 1; then
-                    if ! runuser -u postgres -- "$psql_cmd" -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${HQ_DB_NAME}\" OWNER \"${HQ_DB_USER}\";" >/dev/null 2>&1; then
+                if ! runuser -u postgres -- "$psql_cmd" -tAc "SELECT 1 FROM pg_database WHERE datname='${HQ_DB_NAME}'" </dev/null 2>/dev/null | grep -q 1; then
+                    if ! runuser -u postgres -- "$psql_cmd" -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${HQ_DB_NAME}\" OWNER \"${HQ_DB_USER}\";" </dev/null >/dev/null 2>&1; then
                         TASK_ERR="PostgreSQL database ${HQ_DB_NAME} creation failed"
                         return 1
                     fi
@@ -2529,7 +2584,7 @@ SQL
                 convert_mysql_dump "$ISO_FOUND_DUMP" "$pg_dump_tmp" "postgresql"
                 chmod 644 "$pg_dump_tmp"
                 local pg_imp_err=""
-                if ! pg_imp_err="$(runuser -u postgres -- "$psql_cmd" -v ON_ERROR_STOP=1 -d "$HQ_DB_NAME" -f "$pg_dump_tmp" 2>&1)"; then
+                if ! pg_imp_err="$(runuser -u postgres -- "$psql_cmd" -v ON_ERROR_STOP=1 -d "$HQ_DB_NAME" -f "$pg_dump_tmp" </dev/null 2>&1)"; then
                     command rm -f "$pg_dump_tmp"
                     pg_imp_err="$(tr '\n' ' ' <<< "$pg_imp_err" | head -c 160)"
                     TASK_ERR="PostgreSQL SQL dump import into $HQ_DB_NAME failed (${pg_imp_err})"
@@ -2595,132 +2650,143 @@ PYEOF
 
         # Attach PDO-backed mysqli compatibility shim when PostgreSQL or SQLite is chosen for a mysqli-based PHP page
         if { [ "$HQ_DBMS" = "postgresql" ] || [ "$HQ_DBMS" = "sqlite" ]; } && grep -qiE 'mysqli' "${web_root}/index.php"; then
-            cat > "${web_root}/mod2_db_shim.php" <<'PHPSHIM'
+            local shim_drv="pgsql"
+            [ "$HQ_DBMS" = "sqlite" ] && shim_drv="sqlite"
+            cat > "${web_root}/mod2_db_shim.php" <<PHPSHIM
 <?php
+if (!defined('MOD2_DB_DRIVER')) {
+    define('MOD2_DB_DRIVER', '${shim_drv}');
+}
 if (!class_exists('mysqli', false)) {
-    define('MYSQLI_ASSOC', 1);
-    define('MYSQLI_NUM', 2);
-    define('MYSQLI_BOTH', 3);
+    if (!defined('MYSQLI_ASSOC')) define('MYSQLI_ASSOC', 1);
+    if (!defined('MYSQLI_NUM')) define('MYSQLI_NUM', 2);
+    if (!defined('MYSQLI_BOTH')) define('MYSQLI_BOTH', 3);
+    if (!defined('MYSQLI_REPORT_OFF')) define('MYSQLI_REPORT_OFF', 0);
+    if (!defined('MYSQLI_REPORT_ERROR')) define('MYSQLI_REPORT_ERROR', 1);
+    if (!defined('MYSQLI_REPORT_STRICT')) define('MYSQLI_REPORT_STRICT', 2);
+    if (!defined('MYSQLI_REPORT_INDEX')) define('MYSQLI_REPORT_INDEX', 4);
+    if (!defined('MYSQLI_REPORT_ALL')) define('MYSQLI_REPORT_ALL', 255);
 
-    $GLOBALS['__mod2_last_connect_error'] = '';
+    \$GLOBALS['__mod2_last_connect_error'] = '';
 
     class mysqli_result {
-        private $rows = [];
-        private $pos = 0;
-        public $num_rows = 0;
+        private \$rows = [];
+        private \$pos = 0;
+        public \$num_rows = 0;
 
-        public function __construct($stmt) {
-            if ($stmt instanceof PDOStatement) {
-                $this->rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-                $this->num_rows = count($this->rows);
+        public function __construct(\$stmt) {
+            if (\$stmt instanceof PDOStatement) {
+                \$this->rows = \$stmt->fetchAll(PDO::FETCH_ASSOC);
+                \$this->num_rows = count(\$this->rows);
             }
         }
 
         public function fetch_assoc() {
-            if ($this->pos >= $this->num_rows) return null;
-            return $this->rows[$this->pos++];
+            if (\$this->pos >= \$this->num_rows) return null;
+            return \$this->rows[\$this->pos++];
         }
 
         public function fetch_row() {
-            $r = $this->fetch_assoc();
-            return $r === null ? null : array_values($r);
+            \$r = \$this->fetch_assoc();
+            return \$r === null ? null : array_values(\$r);
         }
 
-        public function fetch_array($mode = MYSQLI_BOTH) {
-            $r = $this->fetch_assoc();
-            if ($r === null) return null;
-            if ($mode === MYSQLI_ASSOC) return $r;
-            if ($mode === MYSQLI_NUM) return array_values($r);
-            return array_merge($r, array_values($r));
+        public function fetch_array(\$mode = MYSQLI_BOTH) {
+            \$r = \$this->fetch_assoc();
+            if (\$r === null) return null;
+            if (\$mode === MYSQLI_ASSOC) return \$r;
+            if (\$mode === MYSQLI_NUM) return array_values(\$r);
+            return array_merge(\$r, array_values(\$r));
         }
 
-        public function fetch_all($mode = MYSQLI_NUM) {
-            if ($mode === MYSQLI_ASSOC) return $this->rows;
-            return array_map('array_values', $this->rows);
+        public function fetch_all(\$mode = MYSQLI_NUM) {
+            if (\$mode === MYSQLI_ASSOC) return \$this->rows;
+            return array_map('array_values', \$this->rows);
         }
 
-        public function free() { $this->rows = []; }
-        public function close() { $this->rows = []; }
+        public function free() { \$this->rows = []; }
+        public function close() { \$this->rows = []; }
     }
 
     class mysqli {
-        public $pdo = null;
-        public $connect_error = null;
-        public $connect_errno = 0;
-        public $error = '';
-        public $errno = 0;
-        public $insert_id = 0;
-        public $affected_rows = 0;
+        public \$pdo = null;
+        public \$connect_error = null;
+        public \$connect_errno = 0;
+        public \$error = '';
+        public \$errno = 0;
+        public \$insert_id = 0;
+        public \$affected_rows = 0;
 
-        public function __construct($host = 'localhost', $user = '', $pass = '', $db = '', $port = 0) {
-            $driver = getenv('MOD2_DB_DRIVER') ?: (strpos((string)$db, '/') === 0 ? 'sqlite' : 'pgsql');
+        public function __construct(\$host = 'localhost', \$user = '', \$pass = '', \$db = '', \$port = 0) {
+            \$driver = defined('MOD2_DB_DRIVER') ? MOD2_DB_DRIVER : (strpos((string)\$db, '/') === 0 ? 'sqlite' : 'pgsql');
             try {
-                if ($driver === 'sqlite') {
-                    $this->pdo = new PDO('sqlite:' . $db);
+                if (\$driver === 'sqlite') {
+                    \$this->pdo = new PDO('sqlite:' . \$db);
                 } else {
-                    $p = $port ? (int)$port : 5432;
-                    $dsn = "pgsql:host={$host};port={$p};dbname={$db}";
-                    $this->pdo = new PDO($dsn, $user, $pass);
+                    \$p = \$port ? (int)\$port : 5432;
+                    \$dsn = "pgsql:host={\$host};port={\$p};dbname={\$db}";
+                    \$this->pdo = new PDO(\$dsn, \$user, \$pass);
                 }
-                $this->pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-                $GLOBALS['__mod2_last_connect_error'] = '';
-            } catch (Throwable $e) {
-                $this->connect_error = $e->getMessage();
-                $this->connect_errno = 1;
-                $GLOBALS['__mod2_last_connect_error'] = $this->connect_error;
+                \$this->pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+                \$GLOBALS['__mod2_last_connect_error'] = '';
+            } catch (Throwable \$e) {
+                \$this->connect_error = \$e->getMessage();
+                \$this->connect_errno = 1;
+                \$GLOBALS['__mod2_last_connect_error'] = \$this->connect_error;
             }
         }
 
-        private function adapt_sql($sql) {
-            return str_replace('`', '"', $sql);
+        private function adapt_sql(\$sql) {
+            return str_replace('\`', '"', \$sql);
         }
 
-        public function query($sql) {
-            if (!$this->pdo) return false;
-            $trimmed = trim((string)$sql);
-            if (preg_match('/^SET\s+(NAMES|CHARACTER\s+SET|SESSION|sql_mode)/i', $trimmed)) {
+        public function query(\$sql) {
+            if (!\$this->pdo) return false;
+            \$trimmed = trim((string)\$sql);
+            if (preg_match('/^SET\s+(NAMES|CHARACTER\s+SET|SESSION|sql_mode)/i', \$trimmed)) {
                 return true;
             }
             try {
-                $s = $this->adapt_sql($sql);
-                $stmt = $this->pdo->query($s);
-                if ($stmt === false) return false;
-                $this->affected_rows = $stmt->rowCount();
-                if ($stmt->columnCount() > 0) {
-                    return new mysqli_result($stmt);
+                \$s = \$this->adapt_sql(\$sql);
+                \$stmt = \$this->pdo->query(\$s);
+                if (\$stmt === false) return false;
+                \$this->affected_rows = \$stmt->rowCount();
+                if (\$stmt->columnCount() > 0) {
+                    return new mysqli_result(\$stmt);
                 }
                 return true;
-            } catch (Throwable $e) {
-                $this->error = $e->getMessage();
-                $this->errno = 1;
+            } catch (Throwable \$e) {
+                \$this->error = \$e->getMessage();
+                \$this->errno = 1;
                 return false;
             }
         }
 
-        public function real_escape_string($str) {
-            if (!$this->pdo) return addslashes((string)$str);
-            $q = $this->pdo->quote((string)$str);
-            return substr($q, 1, -1);
+        public function real_escape_string(\$str) {
+            if (!\$this->pdo) return addslashes((string)\$str);
+            \$q = \$this->pdo->quote((string)\$str);
+            return substr(\$q, 1, -1);
         }
 
-        public function set_charset($cs) { return true; }
-        public function close() { $this->pdo = null; return true; }
+        public function set_charset(\$cs) { return true; }
+        public function close() { \$this->pdo = null; return true; }
     }
 
-    function mysqli_connect($h = 'localhost', $u = '', $p = '', $d = '', $port = 0) {
-        $obj = new mysqli($h, $u, $p, $d, $port);
-        return $obj->connect_errno ? false : $obj;
+    function mysqli_report(\$flags = 0) { return true; }
+    function mysqli_connect(\$h = 'localhost', \$u = '', \$p = '', \$d = '', \$port = 0) {
+        \$obj = new mysqli(\$h, \$u, \$p, \$d, \$port);
+        return \$obj->connect_errno ? false : \$obj;
     }
-    function mysqli_connect_error() { return (string)($GLOBALS['__mod2_last_connect_error'] ?? ''); }
-    function mysqli_query($link, $sql) { return $link instanceof mysqli ? $link->query($sql) : false; }
-    function mysqli_fetch_assoc($res) { return $res instanceof mysqli_result ? $res->fetch_assoc() : null; }
-    function mysqli_fetch_array($res, $m = MYSQLI_BOTH) { return $res instanceof mysqli_result ? $res->fetch_array($m) : null; }
-    function mysqli_fetch_row($res) { return $res instanceof mysqli_result ? $res->fetch_row() : null; }
-    function mysqli_num_rows($res) { return $res instanceof mysqli_result ? $res->num_rows : 0; }
-    function mysqli_real_escape_string($link, $s) { return $link instanceof mysqli ? $link->real_escape_string($s) : addslashes((string)$s); }
-    function mysqli_set_charset($link, $cs) { return true; }
-    function mysqli_error($link) { return $link instanceof mysqli ? $link->error : ''; }
-    function mysqli_close($link) { return $link instanceof mysqli ? $link->close() : true; }
+    function mysqli_connect_error() { return (string)(\$GLOBALS['__mod2_last_connect_error'] ?? ''); }
+    function mysqli_query(\$link, \$sql) { return \$link instanceof mysqli ? \$link->query(\$sql) : false; }
+    function mysqli_fetch_assoc(\$res) { return \$res instanceof mysqli_result ? \$res->fetch_assoc() : null; }
+    function mysqli_fetch_array(\$res, \$m = MYSQLI_BOTH) { return \$res instanceof mysqli_result ? \$res->fetch_array(\$m) : null; }
+    function mysqli_fetch_row(\$res) { return \$res instanceof mysqli_result ? \$res->fetch_row() : null; }
+    function mysqli_num_rows(\$res) { return \$res instanceof mysqli_result ? \$res->num_rows : 0; }
+    function mysqli_real_escape_string(\$link, \$s) { return \$link instanceof mysqli ? \$link->real_escape_string(\$s) : addslashes((string)\$s); }
+    function mysqli_set_charset(\$link, \$cs) { return true; }
+    function mysqli_error(\$link) { return \$link instanceof mysqli ? \$link->error : ''; }
+    function mysqli_close(\$link) { return \$link instanceof mysqli ? \$link->close() : true; }
 }
 PHPSHIM
             chmod 644 "${web_root}/mod2_db_shim.php"
@@ -2745,17 +2811,15 @@ PYSHIMWRAP
         for ap_f in /etc/httpd2/conf/sites-available/*.conf /etc/httpd2/conf/sites-enabled/*.conf; do
             [ -f "$ap_f" ] || continue
             sed -i -E "s/<VirtualHost \*:[0-9]+>/<VirtualHost *:${HQ_WEB_PORT}>/g" "$ap_f"
-            if [ "$HQ_DBMS" = "sqlite" ]; then
-                grep -q 'MOD2_DB_DRIVER' "$ap_f" || sed -i "/<VirtualHost/a \    SetEnv MOD2_DB_DRIVER sqlite" "$ap_f"
-            elif [ "$HQ_DBMS" = "postgresql" ]; then
-                grep -q 'MOD2_DB_DRIVER' "$ap_f" || sed -i "/<VirtualHost/a \    SetEnv MOD2_DB_DRIVER pgsql" "$ap_f"
-            fi
+            sed -i -E '/^[[:space:]]*SetEnv[[:space:]]+MOD2_DB_DRIVER[[:space:]]+/d' "$ap_f"
         done
 
-        systemctl enable --now httpd2 || true
-        systemctl restart httpd2 || true
+        systemctl enable --now httpd2 >/dev/null 2>&1 || true
+        systemctl restart httpd2 >/dev/null 2>&1 || true
         if ! systemctl is-active --quiet httpd2 2>/dev/null; then
-            TASK_ERR="httpd2 failed to start on port ${HQ_WEB_PORT}"
+            local ap_err=""
+            ap_err="$(httpd2 -t 2>&1 | tr '\n' ' ' | head -c 140 || true)"
+            TASK_ERR="httpd2 failed to start on port ${HQ_WEB_PORT}${ap_err:+ ($ap_err)}"
             return 1
         fi
         if ! curl -fsS -m 5 "http://127.0.0.1:${HQ_WEB_PORT}/" >/dev/null 2>&1; then
@@ -3710,7 +3774,7 @@ EOF
                         postgresql)
                             cat >> "$hfile" <<EOF
 apt-get install -y postgresql16-server php8.2-pgsql
-/usr/sbin/postgresql-initdb
+runuser -u postgres -- initdb -D /var/lib/pgsql/data --encoding=UTF8 --locale=C --auth=trust
 systemctl enable --now postgresql
 runuser -u postgres -- psql -c "CREATE USER ${HQ_DB_USER} WITH SUPERUSER PASSWORD '${HQ_DB_PASS}';"
 runuser -u postgres -- psql -c "CREATE DATABASE ${HQ_DB_NAME} OWNER ${HQ_DB_USER};"
@@ -3719,9 +3783,17 @@ EOF
                             ;;
                         sqlite)
                             cat >> "$hfile" <<EOF
-apt-get install -y sqlite3 php8.2-pdo_sqlite
+apt-get install -y sqlite3 php8.2-sqlite3
 mkdir -p /var/lib/sqlite
 sqlite3 /var/lib/sqlite/${HQ_DB_NAME}.db < /mnt/iso/web/dump.sql
+EOF
+                            ;;
+                        mysql)
+                            cat >> "$hfile" <<EOF
+apt-get install -y MySQL-server MySQL-client php8.2-mysqlnd-mysqli
+systemctl enable --now mysqld
+mysql -u root -e "CREATE DATABASE ${HQ_DB_NAME}; CREATE USER '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${HQ_DB_PASS}'; GRANT ALL PRIVILEGES ON ${HQ_DB_NAME}.* TO '${HQ_DB_USER}'@'localhost'; FLUSH PRIVILEGES;"
+mysql -u root ${HQ_DB_NAME} < /mnt/iso/web/dump.sql
 EOF
                             ;;
                         *)
