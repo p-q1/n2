@@ -70,6 +70,63 @@ mod2_main() {
         return 1
     }
 
+    describe_peer_link() {
+        local peer_role="$1" def_cidr="$2"
+        local p_ip="${def_cidr%/*}"
+        local p_net
+        p_net="$(calc_net "$def_cidr")"
+
+        local dir_if=""
+        dir_if="$(find_iface_by_net "$p_net" || true)"
+        if [ -n "$dir_if" ]; then
+            echo "direct on ${dir_if}"
+            return 0
+        fi
+
+        local r_line=""
+        r_line="$(ip -4 route show "$p_net" 2>/dev/null | head -n 1 || true)"
+        [ -z "$r_line" ] && r_line="$(ip -4 route get "$p_ip" 2>/dev/null | head -n 1 || true)"
+        if grep -qiE 'proto (ospf|zebra|bird|frr)' <<< "$r_line"; then
+            echo "linked via OSPF"
+            return 0
+        fi
+
+        case "${MACHINE}->${peer_role}" in
+            "ISP->HQ-RTR"|"ISP->BR-RTR"|"HQ-RTR->ISP"|"BR-RTR->ISP")
+                echo "direct WAN link" ;;
+            "ISP->BR-FW"|"ISP->BR-SRV")
+                echo "linked via BR-RTR / OSPF" ;;
+            "ISP->HQ-SRV"|"ISP->HQ-CLI")
+                echo "linked via HQ-RTR / OSPF" ;;
+            "HQ-RTR->HQ-SRV"|"HQ-RTR->HQ-CLI")
+                echo "direct / VLAN" ;;
+            "HQ-RTR->BR-RTR")
+                echo "linked via ISP" ;;
+            "HQ-RTR->BR-FW"|"HQ-RTR->BR-SRV")
+                echo "linked via ISP -> BR-RTR / OSPF" ;;
+            "BR-RTR->BR-FW"|"BR-RTR->BR-SRV")
+                echo "linked via OSPF" ;;
+            "BR-RTR->HQ-RTR")
+                echo "linked via ISP" ;;
+            "BR-RTR->HQ-SRV"|"BR-RTR->HQ-CLI")
+                echo "linked via ISP -> HQ-RTR / OSPF" ;;
+            "HQ-SRV->HQ-RTR"|"HQ-CLI->HQ-RTR"|"HQ-SRV->HQ-CLI"|"HQ-CLI->HQ-SRV")
+                echo "linked via HQ-RTR / VLAN" ;;
+            "HQ-SRV->ISP"|"HQ-CLI->ISP")
+                echo "linked via HQ-RTR" ;;
+            "HQ-SRV->BR-RTR"|"HQ-SRV->BR-FW"|"HQ-SRV->BR-SRV"|"HQ-CLI->BR-RTR"|"HQ-CLI->BR-FW"|"HQ-CLI->BR-SRV")
+                echo "linked via HQ-RTR -> ISP -> BR-RTR / OSPF" ;;
+            "BR-SRV->BR-RTR"|"BR-SRV->BR-FW")
+                echo "linked via OSPF" ;;
+            "BR-SRV->ISP")
+                echo "linked via BR-RTR" ;;
+            "BR-SRV->HQ-RTR"|"BR-SRV->HQ-SRV"|"BR-SRV->HQ-CLI")
+                echo "linked via BR-RTR -> ISP -> HQ-RTR / OSPF" ;;
+            *)
+                echo "routed" ;;
+        esac
+    }
+
     validate_ip() {
         local ip="$1" o1 o2 o3 o4 o
         [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
@@ -248,7 +305,7 @@ mod2_main() {
     # --- Hostname & Domain-Based Role Detection (Read-Only) ---
     local DETECTED_ROLE="" DETECTED_DOMAIN=""
     local -a HOST_CANDIDATES=() DOMAIN_CANDIDATES=()
-    local hc_item dc_item
+    local hc_item dc_item w
 
     for hc_item in \
         "$(hostname -f 2>/dev/null || true)" \
@@ -276,7 +333,6 @@ mod2_main() {
         fi
     done
 
-    # Domain candidates from DNS/Kerberos/Samba/BIND configs
     for dc_item in \
         "$(dnsdomainname 2>/dev/null || true)" \
         "$(awk '/^[[:space:]]*(search|domain)[[:space:]]+/{for(i=2;i<=NF;i++) print $i}' /etc/resolv.conf 2>/dev/null || true)" \
@@ -302,7 +358,6 @@ mod2_main() {
     done
     [ -n "$DETECTED_DOMAIN" ] || DETECTED_DOMAIN="au-team.irpo"
 
-    # Fallback role inference from existing domain/network services if hostname was generic
     if [ -z "$DETECTED_ROLE" ]; then
         local global_if_cnt
         global_if_cnt="$(ip -o -4 addr show scope global 2>/dev/null | awk '{print $2}' | sort -u | wc -l || echo 0)"
@@ -367,7 +422,7 @@ mod2_main() {
     echo "DISK: ${SCAN_DISK} | ISO: ${SCAN_ISO}"
     echo ""
     echo "--- GUIDE ---"
-    echo "1. Power on all VMs first. Enter other hosts' IPs with masks (IP/CIDR); local IP is auto-detected."
+    echo "1. Power on all VMs first. Local IP is auto-detected; enter peer IPs with masks (IP/CIDR)."
     echo "2. Press [Enter] to accept [default]. The VM will reboot automatically if there are no errors."
     echo ""
 
@@ -398,7 +453,6 @@ mod2_main() {
     local AD_REALM="${DOMAIN^^}"
     local AD_WORKGROUP="${AD_REALM%%.*}"
 
-    # Detect local interface defaults before network map
     local DEF_WAN_IF="ens19"
     local det_def_if
     det_def_if="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)"
@@ -415,7 +469,7 @@ mod2_main() {
         BR_RTR_WAN_IF=$(ask "wan iface" "$DEF_WAN_IF")
     fi
 
-    # Auto-detect local machine's own IP/CIDR(s) so we NEVER ask the machine for its own IP
+    # Auto-detect local machine's own IP/CIDR(s)
     local LOCAL_PRIMARY_CIDR=""
     LOCAL_PRIMARY_CIDR="$(ip -o -4 addr show scope global 2>/dev/null | awk '{print $4; exit}' || true)"
 
@@ -425,7 +479,7 @@ mod2_main() {
     local ISP_CIDR="172.16.1.1/28"
     local HQ_RTR_WAN_CIDR="172.16.1.2/28"
     local BR_RTR_WAN_CIDR="172.16.2.2/28"
-    local BR_FW_CIDR="172.16.3.2/28"
+    local BR_FW_CIDR="192.168.30.2/30"
     local HQ_SRV_CIDR="192.168.100.2/27"
     local BR_SRV_CIDR="192.168.0.2/28"
     local HQ_CLI_CIDR="192.168.200.2/28"
@@ -472,14 +526,14 @@ mod2_main() {
     esac
 
     echo ""
-    echo "--- Network Map (Other Hosts | Local: $SELF_NET_AUTO) ---"
-    [ "$MACHINE" != "ISP" ]    && ISP_CIDR=$(ask_cidr "isp ip/mask" "$ISP_CIDR")
-    [ "$MACHINE" != "HQ-RTR" ] && HQ_RTR_WAN_CIDR=$(ask_cidr "hq-rtr wan ip/mask" "$HQ_RTR_WAN_CIDR")
-    [ "$MACHINE" != "BR-RTR" ] && BR_RTR_WAN_CIDR=$(ask_cidr "br-rtr wan ip/mask" "$BR_RTR_WAN_CIDR")
-    BR_FW_CIDR=$(ask_cidr "br-fw ip/mask" "$BR_FW_CIDR")
-    [ "$MACHINE" != "HQ-SRV" ] && HQ_SRV_CIDR=$(ask_cidr "hq-srv ip/mask" "$HQ_SRV_CIDR")
-    [ "$MACHINE" != "BR-SRV" ] && BR_SRV_CIDR=$(ask_cidr "br-srv ip/mask" "$BR_SRV_CIDR")
-    [ "$MACHINE" != "HQ-CLI" ] && HQ_CLI_CIDR=$(ask_cidr "hq-cli ip/mask" "$HQ_CLI_CIDR")
+    echo "--- Network Map (Local: $SELF_NET_AUTO) ---"
+    [ "$MACHINE" != "ISP" ]    && ISP_CIDR=$(ask_cidr "isp ip/mask ($(describe_peer_link ISP "$ISP_CIDR"))" "$ISP_CIDR")
+    [ "$MACHINE" != "HQ-RTR" ] && HQ_RTR_WAN_CIDR=$(ask_cidr "hq-rtr wan ip/mask ($(describe_peer_link HQ-RTR "$HQ_RTR_WAN_CIDR"))" "$HQ_RTR_WAN_CIDR")
+    [ "$MACHINE" != "BR-RTR" ] && BR_RTR_WAN_CIDR=$(ask_cidr "br-rtr wan ip/mask ($(describe_peer_link BR-RTR "$BR_RTR_WAN_CIDR"))" "$BR_RTR_WAN_CIDR")
+    BR_FW_CIDR=$(ask_cidr "br-fw ip/mask ($(describe_peer_link BR-FW "$BR_FW_CIDR"))" "$BR_FW_CIDR")
+    [ "$MACHINE" != "HQ-SRV" ] && HQ_SRV_CIDR=$(ask_cidr "hq-srv ip/mask ($(describe_peer_link HQ-SRV "$HQ_SRV_CIDR"))" "$HQ_SRV_CIDR")
+    [ "$MACHINE" != "BR-SRV" ] && BR_SRV_CIDR=$(ask_cidr "br-srv ip/mask ($(describe_peer_link BR-SRV "$BR_SRV_CIDR"))" "$BR_SRV_CIDR")
+    [ "$MACHINE" != "HQ-CLI" ] && HQ_CLI_CIDR=$(ask_cidr "hq-cli ip/mask ($(describe_peer_link HQ-CLI "$HQ_CLI_CIDR"))" "$HQ_CLI_CIDR")
 
     # Derive clean host IPs and network CIDRs automatically
     local ISP_IP="${ISP_CIDR%/*}"
@@ -504,7 +558,10 @@ mod2_main() {
     local ISP_WEB_PORT="8080" ISP_WEB_LOGIN="WEB" ISP_WEB_PASS="P@ssw0rd" ISP_DOCKER_PORT="8080"
 
     local HQ_RTR_WEB_EXT="8080" HQ_RTR_WEB_INT="80" HQ_RTR_SSH_EXT="2027" HQ_RTR_SSH_INT="2027"
+    local HQ_RTR_SSH_USER="net_admin" HQ_RTR_SSH_PASS="P@ssw0rd" HQ_RTR_MGMT_SSH_PORT="22"
+
     local BR_RTR_DOC_EXT="8080" BR_RTR_DOC_INT="8080" BR_RTR_SSH_EXT="2027" BR_RTR_SSH_INT="2027"
+    local BR_RTR_SSH_USER="net_admin" BR_RTR_SSH_PASS="P@ssw0rd" BR_RTR_MGMT_SSH_PORT="22"
 
     local DEF_DISKS="sdb,sdc"
     if [ "${#FREE_DISKS_ARR[@]}" -ge 2 ]; then
@@ -515,15 +572,23 @@ mod2_main() {
 
     local HQ_RAID_LEVEL="0" HQ_RAID_DISKS="$DEF_DISKS" HQ_RAID_FOLDER="/raid" HQ_NFS_FOLDER="nfs"
     local HQ_ISO_PATH="$SCAN_ISO" HQ_DB_NAME="webdb" HQ_DB_USER="web" HQ_DB_PASS="P@ssw0rd"
+    local HQ_SRV_SSH_USER="sshuser" HQ_SRV_SSH_PASS="P@ssw0rd" HQ_SRV_SSH_PORT="2027"
 
     local BR_DOMAIN="${DOMAIN^^}" BR_ADMIN_PASS="P@ssw0rd"
     local BR_USER_PREFIX="hquser" BR_USER_COUNT="5" BR_USER_PASS="P@ssw0rd" BR_GROUP="hq"
-    local BR_ANS_USER="sshuser" BR_ANS_PASS="P@ssw0rd" BR_ISO_PATH="$SCAN_ISO" BR_DOCKER_PORT="8080"
+    local BR_ISO_PATH="$SCAN_ISO" BR_DOCKER_PORT="8080"
+
+    # Ansible target credentials on BR-SRV
+    local ANS_HQ_SRV_USER="sshuser" ANS_HQ_SRV_PASS="P@ssw0rd" ANS_HQ_SRV_PORT="2027"
+    local ANS_HQ_CLI_USER="sshuser" ANS_HQ_CLI_PASS="P@ssw0rd" ANS_HQ_CLI_PORT="22"
+    local ANS_HQ_RTR_USER="net_admin" ANS_HQ_RTR_PASS="P@ssw0rd" ANS_HQ_RTR_PORT="22"
+    local ANS_BR_RTR_USER="net_admin" ANS_BR_RTR_PASS="P@ssw0rd" ANS_BR_RTR_PORT="22"
 
     local CLI_DOMAIN="$DOMAIN" CLI_ADMIN_USER="Administrator" CLI_ADMIN_PASS="P@ssw0rd"
     local CLI_SUDO_GROUP="hq" CLI_SUDO_CMDS="/bin/cat,/bin/grep,/usr/bin/id"
     local CLI_NFS_SRV_DIR="/raid/nfs" CLI_NFS_LOC_DIR="/mnt/nfs"
     local CLI_USE_SITES="y" CLI_INSTALL_BROWSER="y"
+    local CLI_SSH_USER="sshuser" CLI_SSH_PASS="P@ssw0rd" CLI_SSH_PORT="22"
     local CLI_DL_URL="https://clck.ru/3XkwNQ"
     local CLI_DL_FALLBACK="https://raw.githubusercontent.com/p-q1/n2/main/%D0%9F%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%BA%D0%B0.txt"
 
@@ -532,7 +597,7 @@ mod2_main() {
     case "$MACHINE" in
         ISP)
             ISP_NTP_UPSTREAM=$(ask "ntp server" "pool.ntp.org")
-            ISP_STRATUM=$(ask_int_range "stratum" "5" 1 15)
+            ISP_STRATUM=$(ask_int_range "local fallback stratum" "5" 1 15)
             ISP_USE_SITES=$(ask_yn "use sites [y/n]" "y")
             if [ "$ISP_USE_SITES" = "y" ]; then
                 ISP_WEB_PORT=$(ask_port "web port" "8080")
@@ -551,14 +616,20 @@ mod2_main() {
             HQ_RTR_CLI_IF=$(ask "hq-cli iface" "$def_cli_if")
             HQ_RTR_WEB_EXT=$(ask_port "web ext port" "8080")
             HQ_RTR_WEB_INT=$(ask_port "web int port" "80")
-            HQ_RTR_SSH_EXT=$(ask_port "ssh ext port" "2027")
-            HQ_RTR_SSH_INT=$(ask_port "ssh int port" "2027")
+            HQ_RTR_SSH_EXT=$(ask_port "ssh ext port (to hq-srv)" "2027")
+            HQ_RTR_SSH_INT=$(ask_port "ssh int port (to hq-srv)" "2027")
+            HQ_RTR_SSH_USER=$(ask "ansible ssh user (local)" "net_admin")
+            HQ_RTR_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
+            HQ_RTR_MGMT_SSH_PORT=$(ask_port "local sshd port" "22")
             ;;
         BR-RTR)
             BR_RTR_DOC_EXT=$(ask_port "docker ext port" "8080")
             BR_RTR_DOC_INT=$(ask_port "docker int port" "8080")
-            BR_RTR_SSH_EXT=$(ask_port "ssh ext port" "2027")
-            BR_RTR_SSH_INT=$(ask_port "ssh int port" "2027")
+            BR_RTR_SSH_EXT=$(ask_port "ssh ext port (to br-srv)" "2027")
+            BR_RTR_SSH_INT=$(ask_port "ssh int port (to br-srv)" "2027")
+            BR_RTR_SSH_USER=$(ask "ansible ssh user (local)" "net_admin")
+            BR_RTR_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
+            BR_RTR_MGMT_SSH_PORT=$(ask_port "local sshd port" "22")
             ;;
         HQ-SRV)
             HQ_RAID_LEVEL=$(ask_raid_level "0")
@@ -569,6 +640,9 @@ mod2_main() {
             HQ_DB_NAME=$(ask "db name" "webdb")
             HQ_DB_USER=$(ask "db user" "web")
             HQ_DB_PASS=$(ask_secret "db password" "P@ssw0rd")
+            HQ_SRV_SSH_USER=$(ask "ansible ssh user (local)" "sshuser")
+            HQ_SRV_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
+            HQ_SRV_SSH_PORT=$(ask_port "local sshd port" "2027")
             ;;
         BR-SRV)
             BR_DOMAIN=$(ask_domain "domain" "${DOMAIN^^}")
@@ -580,10 +654,23 @@ mod2_main() {
             BR_USER_COUNT=$(ask_int_range "user count" "5" 1 100)
             BR_USER_PASS=$(ask_secret "user password" "P@ssw0rd")
             BR_GROUP=$(ask "group" "hq")
-            BR_ANS_USER=$(ask "ansible ssh user" "sshuser")
-            BR_ANS_PASS=$(ask_secret "ansible ssh password" "P@ssw0rd")
             BR_ISO_PATH=$(ask "iso path" "$SCAN_ISO")
             BR_DOCKER_PORT=$(ask_port "docker port" "8080")
+            echo ""
+            echo "[!] WARNING: Ensure SSH users are already created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR."
+            echo "    IPs are taken from the Network Map; enter verified SSH user, password, and port for each host:"
+            ANS_HQ_SRV_USER=$(ask "hq-srv ($HQ_SRV_IP) ssh user" "sshuser")
+            ANS_HQ_SRV_PASS=$(ask_secret "hq-srv ($HQ_SRV_IP) ssh password" "P@ssw0rd")
+            ANS_HQ_SRV_PORT=$(ask_port "hq-srv ($HQ_SRV_IP) ssh port" "2027")
+            ANS_HQ_CLI_USER=$(ask "hq-cli ($HQ_CLI_IP) ssh user" "sshuser")
+            ANS_HQ_CLI_PASS=$(ask_secret "hq-cli ($HQ_CLI_IP) ssh password" "P@ssw0rd")
+            ANS_HQ_CLI_PORT=$(ask_port "hq-cli ($HQ_CLI_IP) ssh port" "22")
+            ANS_HQ_RTR_USER=$(ask "hq-rtr ($HQ_RTR_WAN_IP) ssh user" "net_admin")
+            ANS_HQ_RTR_PASS=$(ask_secret "hq-rtr ($HQ_RTR_WAN_IP) ssh password" "P@ssw0rd")
+            ANS_HQ_RTR_PORT=$(ask_port "hq-rtr ($HQ_RTR_WAN_IP) ssh port" "22")
+            ANS_BR_RTR_USER=$(ask "br-rtr ($BR_RTR_WAN_IP) ssh user" "net_admin")
+            ANS_BR_RTR_PASS=$(ask_secret "br-rtr ($BR_RTR_WAN_IP) ssh password" "P@ssw0rd")
+            ANS_BR_RTR_PORT=$(ask_port "br-rtr ($BR_RTR_WAN_IP) ssh port" "22")
             ;;
         HQ-CLI)
             CLI_DOMAIN=$(ask_domain "domain" "$DOMAIN")
@@ -596,6 +683,9 @@ mod2_main() {
             CLI_SUDO_CMDS=$(ask "sudo commands" "/bin/cat,/bin/grep,/usr/bin/id")
             CLI_NFS_SRV_DIR=$(ask "nfs server folder" "/raid/nfs")
             CLI_NFS_LOC_DIR=$(ask "nfs local folder" "/mnt/nfs")
+            CLI_SSH_USER=$(ask "ansible ssh user (local)" "sshuser")
+            CLI_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
+            CLI_SSH_PORT=$(ask_port "local sshd port" "22")
             CLI_USE_SITES=$(ask_yn "use sites [y/n]" "y")
             CLI_INSTALL_BROWSER=$(ask_yn "install browser [y/n]" "y")
             CLI_DL_URL=$(ask "download url" "https://clck.ru/3XkwNQ")
@@ -609,7 +699,7 @@ mod2_main() {
     echo "     hq-srv=$HQ_SRV_IP | br-srv=$BR_SRV_IP | hq-cli=$HQ_CLI_IP ($HQ_CLI_NET)"
     case "$MACHINE" in
         ISP)
-            echo "NTP: upstream=$ISP_NTP_UPSTREAM | stratum=$ISP_STRATUM | allow=${BR_FW_NET}, ${HQ_RTR_WAN_NET}, ${BR_RTR_WAN_NET}, ${HQ_SRV_NET}, ${BR_SRV_NET}, ${HQ_CLI_NET}"
+            echo "NTP: upstream=$ISP_NTP_UPSTREAM | fallback_stratum=$ISP_STRATUM | allow=${BR_FW_NET}, ${HQ_RTR_WAN_NET}, ${BR_RTR_WAN_NET}, ${HQ_SRV_NET}, ${BR_SRV_NET}, ${HQ_CLI_NET}"
             if [ "$ISP_USE_SITES" = "y" ]; then
                 echo "PROXY: web.${DOMAIN}->${HQ_RTR_WAN_IP}:${ISP_WEB_PORT} (user=${ISP_WEB_LOGIN}) | docker.${DOMAIN}->${BR_RTR_WAN_IP}:${ISP_DOCKER_PORT}"
             else
@@ -617,24 +707,26 @@ mod2_main() {
             fi
             ;;
         HQ-RTR)
-            echo "IFACE: wan=$HQ_RTR_WAN_IF | hq-cli=$HQ_RTR_CLI_IF ($HQ_CLI_NET)"
+            echo "IFACE: wan=$HQ_RTR_WAN_IF | hq-cli=$HQ_RTR_CLI_IF ($HQ_CLI_NET) | SSH: ${HQ_RTR_SSH_USER}:${HQ_RTR_MGMT_SSH_PORT}"
             echo "DNAT: ${HQ_RTR_WAN_IP}:${HQ_RTR_WEB_EXT}->${HQ_SRV_IP}:${HQ_RTR_WEB_INT}, ${HQ_RTR_WAN_IP}:${HQ_RTR_SSH_EXT}->${HQ_SRV_IP}:${HQ_RTR_SSH_INT}"
             ;;
         BR-RTR)
-            echo "NTP: server=$ISP_IP | DNAT ($BR_RTR_WAN_IF): ${BR_RTR_WAN_IP}:${BR_RTR_DOC_EXT}->${BR_SRV_IP}:${BR_RTR_DOC_INT}, ${BR_RTR_WAN_IP}:${BR_RTR_SSH_EXT}->${BR_SRV_IP}:${BR_RTR_SSH_INT}"
+            echo "NTP: server=$ISP_IP | SSH: ${BR_RTR_SSH_USER}:${BR_RTR_MGMT_SSH_PORT}"
+            echo "DNAT ($BR_RTR_WAN_IF): ${BR_RTR_WAN_IP}:${BR_RTR_DOC_EXT}->${BR_SRV_IP}:${BR_RTR_DOC_INT}, ${BR_RTR_WAN_IP}:${BR_RTR_SSH_EXT}->${BR_SRV_IP}:${BR_RTR_SSH_INT}"
             ;;
         HQ-SRV)
             local nfs_clean_sub="${HQ_NFS_FOLDER#/}"
             echo "RAID: /dev/md0 level=$HQ_RAID_LEVEL disks=$HQ_RAID_DISKS -> $HQ_RAID_FOLDER (ext4 UUID)"
-            echo "NFS:  ${HQ_RAID_FOLDER%/}/${nfs_clean_sub} -> $HQ_CLI_NET | NTP: $ISP_IP"
-            echo "WEB:  iso=$HQ_ISO_PATH | db=$HQ_DB_NAME | user=$HQ_DB_USER"
+            echo "NFS:  ${HQ_RAID_FOLDER%/}/${nfs_clean_sub} -> ${HQ_CLI_NET}, ${HQ_SRV_NET} (insecure) | NTP: $ISP_IP"
+            echo "WEB:  iso=$HQ_ISO_PATH | db=$HQ_DB_NAME | user=$HQ_DB_USER | SSH: ${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}"
             ;;
         BR-SRV)
             echo "AD:   $AD_REALM ($AD_WORKGROUP) | group=$BR_GROUP | ${BR_USER_PREFIX}1..${BR_USER_PREFIX}${BR_USER_COUNT}"
-            echo "APP:  iso=$BR_ISO_PATH | docker_port=$BR_DOCKER_PORT | NTP: $ISP_IP | Ansible user=$BR_ANS_USER"
+            echo "APP:  iso=$BR_ISO_PATH | docker_port=$BR_DOCKER_PORT | NTP: $ISP_IP"
+            echo "ANS:  hq-srv=${ANS_HQ_SRV_USER}@${HQ_SRV_IP}:${ANS_HQ_SRV_PORT}, hq-cli=${ANS_HQ_CLI_USER}@${HQ_CLI_IP}:${ANS_HQ_CLI_PORT}, hq-rtr=${ANS_HQ_RTR_USER}@${HQ_RTR_WAN_IP}:${ANS_HQ_RTR_PORT}, br-rtr=${ANS_BR_RTR_USER}@${BR_RTR_WAN_IP}:${ANS_BR_RTR_PORT}"
             ;;
         HQ-CLI)
-            echo "AD:   $DOMAIN (admin=$CLI_ADMIN_USER) | sudo=$CLI_SUDO_GROUP ($CLI_SUDO_CMDS)"
+            echo "AD:   $DOMAIN (admin=$CLI_ADMIN_USER) | sudo=$CLI_SUDO_GROUP ($CLI_SUDO_CMDS) | SSH: ${CLI_SSH_USER}:${CLI_SSH_PORT}"
             echo "NFS:  ${HQ_SRV_IP}:${CLI_NFS_SRV_DIR} -> $CLI_NFS_LOC_DIR | sites=$CLI_USE_SITES | browser=$CLI_INSTALL_BROWSER"
             echo "FILE: $CLI_DL_URL -> ~/Downloads/Проверка.txt"
             ;;
@@ -648,7 +740,6 @@ mod2_main() {
         return 1
     fi
 
-    # Clear questionnaire immediately before live apt-get output
     clear
 
     # --- Stage 3: Live Package Installation & Get:N Index Extraction ---
@@ -671,7 +762,7 @@ mod2_main() {
             BASE_PKGS+=(chrony docker-engine docker-compose-v2 ansible openssh-clients sshpass samba-dc-client)
             ;;
         HQ-CLI)
-            BASE_PKGS+=(chrony nfs-utils nfs-clients task-auth-ad-sssd)
+            BASE_PKGS+=(chrony nfs-utils nfs-clients rpcbind task-auth-ad-sssd)
             [ "$CLI_INSTALL_BROWSER" = "y" ] && BASE_PKGS+=(yandex-browser)
             ;;
     esac
@@ -695,7 +786,7 @@ mod2_main() {
     esac
     rm -f "$APT_LOG"
 
-    # --- Internal Configuration Primitives with Error Tracking ---
+    # --- Internal Configuration Primitives with Explicit Error Tracking ---
     local TASK_ERR=""
     local -a FAILED_TASKS=()
     local ISO_MOUNT="/mnt/iso"
@@ -728,14 +819,14 @@ mod2_main() {
     ensure_local_ssh_ready() {
         local ssh_user="$1" ssh_port="$2" ssh_pass="${3:-P@ssw0rd}" add_sudo="${4:-y}"
         if ! id "$ssh_user" >/dev/null 2>&1; then
-            useradd -m -s /bin/bash "$ssh_user" || true
-            echo "${ssh_user}:${ssh_pass}" | chpasswd || true
+            useradd -m -s /bin/bash "$ssh_user" || { TASK_ERR="failed to create user $ssh_user"; return 1; }
         else
             usermod -U "$ssh_user" 2>/dev/null || true
             case "$(getent passwd "$ssh_user" | cut -d: -f7)" in
                 */nologin|*/false|"") usermod -s /bin/bash "$ssh_user" 2>/dev/null || true ;;
             esac
         fi
+        echo "${ssh_user}:${ssh_pass}" | chpasswd || { TASK_ERR="failed to set password for $ssh_user"; return 1; }
 
         local u_home
         u_home="$(getent passwd "$ssh_user" | cut -d: -f6)"
@@ -748,10 +839,8 @@ mod2_main() {
 
         if [ "$add_sudo" = "y" ]; then
             getent group wheel >/dev/null 2>&1 && usermod -aG wheel "$ssh_user" 2>/dev/null || true
-            if [ ! -f "/etc/sudoers.d/${ssh_user}" ] && [ ! -f "/etc/sudoers.d/90-${ssh_user}-nopasswd" ]; then
-                printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$ssh_user" > "/etc/sudoers.d/90-${ssh_user}-nopasswd"
-                chmod 0440 "/etc/sudoers.d/90-${ssh_user}-nopasswd"
-            fi
+            printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$ssh_user" > "/etc/sudoers.d/90-${ssh_user}-nopasswd"
+            chmod 0440 "/etc/sudoers.d/90-${ssh_user}-nopasswd"
         fi
 
         local sshd_cfg="/etc/openssh/sshd_config"
@@ -1069,7 +1158,6 @@ EOF
             w=$((w + 1))
         done
 
-        # Fallback to Samba Winbind (RID) + clean PAM stack
         systemctl disable --now sssd || true
         apt-get install -y samba-winbind samba-winbind-clients || true
 
@@ -1227,7 +1315,7 @@ EOF
 
     # HQ-RTR tasks
     task_hq_rtr_prep() {
-        ensure_local_ssh_ready "net_admin" "22" "P@ssw0rd" "y" || return 1
+        ensure_local_ssh_ready "$HQ_RTR_SSH_USER" "$HQ_RTR_MGMT_SSH_PORT" "$HQ_RTR_SSH_PASS" "y" || return 1
         apply_etcnet_dns "$HQ_SRV_IP" "77.88.8.7" "$HQ_RTR_WAN_IF"
         return 0
     }
@@ -1252,22 +1340,18 @@ EOF
         done
         sysctl -w net.ipv4.ip_forward=1 || { TASK_ERR="failed to enable net.ipv4.ip_forward"; return 1; }
 
-        # DNAT rules for web and SSH
         iptables -t nat -D PREROUTING -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_WEB_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_WEB_INT}" 2>/dev/null || true
         iptables -t nat -I PREROUTING 1 -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_WEB_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_WEB_INT}" || { TASK_ERR="iptables DNAT web rule failed"; return 1; }
 
         iptables -t nat -D PREROUTING -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_SSH_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_SSH_INT}" 2>/dev/null || true
         iptables -t nat -I PREROUTING 1 -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_SSH_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_SSH_INT}" || { TASK_ERR="iptables DNAT ssh rule failed"; return 1; }
 
-        # Hairpin NAT for HQ-CLI interface accessing HQ_RTR_WAN_IP -> HQ-SRV
         iptables -t nat -C POSTROUTING -s "$HQ_CLI_NET" -d "$HQ_SRV_IP" -j MASQUERADE 2>/dev/null || \
             iptables -t nat -A POSTROUTING -s "$HQ_CLI_NET" -d "$HQ_SRV_IP" -j MASQUERADE
 
-        # Outbound NAT on WAN interface
         iptables -t nat -C POSTROUTING -o "$HQ_RTR_WAN_IF" -j MASQUERADE 2>/dev/null || \
             iptables -t nat -A POSTROUTING -o "$HQ_RTR_WAN_IF" -j MASQUERADE
 
-        # Explicit FORWARD rules for HQ-CLI interface and DNAT targets
         iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
             iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
         iptables -C FORWARD -i "$HQ_RTR_CLI_IF" -s "$HQ_CLI_NET" -o "$HQ_RTR_WAN_IF" -j ACCEPT 2>/dev/null || \
@@ -1289,7 +1373,7 @@ EOF
 
     # BR-RTR tasks
     task_br_rtr_prep() {
-        ensure_local_ssh_ready "net_admin" "22" "P@ssw0rd" "y" || return 1
+        ensure_local_ssh_ready "$BR_RTR_SSH_USER" "$BR_RTR_MGMT_SSH_PORT" "$BR_RTR_SSH_PASS" "y" || return 1
         apply_etcnet_dns "$HQ_SRV_IP" "77.88.8.7" "$BR_RTR_WAN_IF"
         setup_chrony_client "$ISP_IP" || return 1
         return 0
@@ -1330,7 +1414,7 @@ EOF
 
     # HQ-SRV tasks
     task_hq_srv_dns_chrony() {
-        ensure_local_ssh_ready "sshuser" "2027" "P@ssw0rd" "y" || return 1
+        ensure_local_ssh_ready "$HQ_SRV_SSH_USER" "$HQ_SRV_SSH_PORT" "$HQ_SRV_SSH_PASS" "y" || return 1
         apply_etcnet_dns "127.0.0.1" "77.88.8.7" ""
 
         local -a zfiles=()
@@ -1432,11 +1516,16 @@ EOF
 
         chmod 755 "$HQ_RAID_FOLDER" || true
         mkdir -p "$full_nfs"
-        chmod 777 "$full_nfs"
+        chmod 1777 "$full_nfs"
 
         touch /etc/exports
         sed -i "\|^${full_nfs}[[:space:]]|d" /etc/exports
-        echo "${full_nfs} ${HQ_CLI_NET}(rw,sync,no_subtree_check,no_root_squash)" >> /etc/exports
+        # 'insecure' is required for user-space gvfs-backend-nfs (Nautilus) and NAT source ports >1024
+        if [ "$HQ_CLI_NET" != "$HQ_SRV_NET" ]; then
+            echo "${full_nfs} ${HQ_CLI_NET}(rw,sync,no_subtree_check,no_root_squash,insecure) ${HQ_SRV_NET}(rw,sync,no_subtree_check,no_root_squash,insecure)" >> /etc/exports
+        else
+            echo "${full_nfs} ${HQ_CLI_NET}(rw,sync,no_subtree_check,no_root_squash,insecure)" >> /etc/exports
+        fi
 
         control rpcbind server || true
         systemctl enable --now rpcbind nfs-server || true
@@ -1447,6 +1536,10 @@ EOF
         systemctl restart nfs-server || true
         if ! systemctl is-active --quiet nfs-server 2>/dev/null; then
             TASK_ERR="nfs-server failed to start"
+            return 1
+        fi
+        if ! exportfs -v | grep -qF "$full_nfs"; then
+            TASK_ERR="$full_nfs missing from active exportfs table"
             return 1
         fi
         return 0
@@ -1533,7 +1626,6 @@ PYEOF
 
     # BR-SRV tasks
     task_br_srv_samba() {
-        ensure_local_ssh_ready "$BR_ANS_USER" "2027" "$BR_ANS_PASS" "y" || return 1
         local dc_short
         dc_short="$(hostname -s 2>/dev/null || echo "br-srv")"
 
@@ -1611,7 +1703,6 @@ PYEOF
         fi
         local docker_dir="/root/testapp"
         mkdir -p "$docker_dir"
-        [ -d "${ISO_MOUNT}/docker" ] && command cp -a "${ISO_MOUNT}/docker/." "$docker_dir/"
 
         local -a ftars=() limgs=()
         local tf lo iname
@@ -1624,9 +1715,21 @@ PYEOF
         done
 
         if [ -n "$ISO_FOUND_COMPOSE" ] && [ -f "$ISO_FOUND_COMPOSE" ]; then
+            local comp_src_dir
+            comp_src_dir="$(dirname "$ISO_FOUND_COMPOSE")"
+            # Copy all non-tar project files/subdirs alongside compose.yaml so relative mounts work
+            while IFS= read -r -d '' item; do
+                case "${item,,}" in
+                    *.tar|*.tar.gz|*.tgz|*.ta) continue ;;
+                esac
+                command cp -a "$item" "$docker_dir/" 2>/dev/null || true
+            done < <(find "$comp_src_dir" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+            [ -d "${ISO_MOUNT}/docker" ] && command cp -a "${ISO_MOUNT}/docker/." "$docker_dir/" 2>/dev/null || true
+
             command cp -f "$ISO_FOUND_COMPOSE" "${docker_dir}/compose.yaml"
             sed -i -E "s/([\"']?)[0-9]+:([0-9]+[\"']?)/\1${BR_DOCKER_PORT}:\2/g" "${docker_dir}/compose.yaml"
         else
+            [ -d "${ISO_MOUNT}/docker" ] && command cp -a "${ISO_MOUNT}/docker/." "$docker_dir/" 2>/dev/null || true
             local img_s="" img_d="" im
             for im in "${limgs[@]+"${limgs[@]}"}"; do
                 case "${im,,}" in
@@ -1729,8 +1832,9 @@ EOF
             fi
         fi
 
-        if ! (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate); then
-            TASK_ERR="docker compose up failed"
+        local up_err=""
+        if ! up_err="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate 2>&1)"; then
+            TASK_ERR="docker compose up failed: $(tail -n 1 <<< "$up_err")"
             return 1
         fi
 
@@ -1738,7 +1842,7 @@ EOF
         while [ "$ws" -lt 24 ]; do
             es="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp config --services 2>/dev/null | sort)"
             rs="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp ps --status running --services 2>/dev/null | sort)"
-            bad_s="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp ps --format '{{.State}}' 2>/dev/null | grep -vi '^running$' || true)"
+            bad_s="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp ps --format '{{.Service}}:{{.State}}' 2>/dev/null | grep -vi ':running$' || true)"
             [ -n "$es" ] && [ "$es" = "$rs" ] && [ -z "$bad_s" ] && pok=1 || pok=0
             curl -fsS -m 3 "http://127.0.0.1:${BR_DOCKER_PORT}" >/dev/null 2>&1 && cok=1 || cok=0
             [ "$pok" -eq 1 ] && [ "$cok" -eq 1 ] && break
@@ -1778,11 +1882,13 @@ EOF
         fi
 
         if [ "$pok" -ne 1 ]; then
-            TASK_ERR="some compose services are not running"
+            local fail_detail
+            fail_detail="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp logs --tail 5 2>/dev/null | grep -Evi '^[[:space:]]*$' | tail -n 1 || true)"
+            TASK_ERR="services not running (${bad_s:-unknown})${fail_detail:+ | $fail_detail}"
             return 1
         fi
         if [ "$cok" -ne 1 ]; then
-            TASK_ERR="container running, but HTTP :${BR_DOCKER_PORT} not responding"
+            TASK_ERR="containers running, but HTTP :${BR_DOCKER_PORT} not responding"
             return 1
         fi
         return 0
@@ -1794,27 +1900,17 @@ EOF
         chmod 700 "$(dirname "$ans_key")"
         [ -f "$ans_key" ] || ssh-keygen -t ed25519 -f "$ans_key" -N ""
 
-        local cli_user_resolved="$BR_ANS_USER"
-        local cand_u
-        for cand_u in "$BR_ANS_USER" "hq-cli" "user"; do
-            if sshpass -p "$BR_ANS_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=4 -o IdentitiesOnly=yes -o PreferredAuthentications=password \
-                -o PubkeyAuthentication=no -i "${ans_key}.pub" -p 22 "${cand_u}@${HQ_CLI_IP}" >/dev/null 2>&1; then
-                cli_user_resolved="$cand_u"
-                break
-            fi
-        done
-
         local -a targets=(
-            "${BR_ANS_USER}|${HQ_SRV_IP}|2027"
-            "net_admin|${HQ_RTR_WAN_IP}|22"
-            "net_admin|${BR_RTR_WAN_IP}|22"
+            "${ANS_HQ_SRV_USER}|${ANS_HQ_SRV_PASS}|${HQ_SRV_IP}|${ANS_HQ_SRV_PORT}"
+            "${ANS_HQ_CLI_USER}|${ANS_HQ_CLI_PASS}|${HQ_CLI_IP}|${ANS_HQ_CLI_PORT}"
+            "${ANS_HQ_RTR_USER}|${ANS_HQ_RTR_PASS}|${HQ_RTR_WAN_IP}|${ANS_HQ_RTR_PORT}"
+            "${ANS_BR_RTR_USER}|${ANS_BR_RTR_PASS}|${BR_RTR_WAN_IP}|${ANS_BR_RTR_PORT}"
         )
-        local t_item t_u t_ip t_p
+        local t_item t_u t_pw t_ip t_p
         for t_item in "${targets[@]}"; do
-            IFS='|' read -r t_u t_ip t_p <<< "$t_item"
-            sshpass -p "$BR_ANS_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=4 -o IdentitiesOnly=yes -o PreferredAuthentications=password \
+            IFS='|' read -r t_u t_pw t_ip t_p <<< "$t_item"
+            sshpass -p "$t_pw" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=5 -o IdentitiesOnly=yes -o PreferredAuthentications=password \
                 -o PubkeyAuthentication=no -i "${ans_key}.pub" -p "$t_p" "${t_u}@${t_ip}" >/dev/null 2>&1 || true
         done
 
@@ -1831,14 +1927,14 @@ EOF
 
         cat > "${ans_dir}/hosts" <<EOF
 [servers]
-hq-srv ansible_host=${HQ_SRV_IP} ansible_user=${BR_ANS_USER} ansible_port=2027
+hq-srv ansible_host=${HQ_SRV_IP} ansible_user=${ANS_HQ_SRV_USER} ansible_port=${ANS_HQ_SRV_PORT}
 
 [clients]
-hq-cli ansible_host=${HQ_CLI_IP} ansible_user=${cli_user_resolved} ansible_port=22
+hq-cli ansible_host=${HQ_CLI_IP} ansible_user=${ANS_HQ_CLI_USER} ansible_port=${ANS_HQ_CLI_PORT}
 
 [routers]
-hq-rtr ansible_host=${HQ_RTR_WAN_IP} ansible_user=net_admin ansible_port=22
-br-rtr ansible_host=${BR_RTR_WAN_IP} ansible_user=net_admin ansible_port=22
+hq-rtr ansible_host=${HQ_RTR_WAN_IP} ansible_user=${ANS_HQ_RTR_USER} ansible_port=${ANS_HQ_RTR_PORT}
+br-rtr ansible_host=${BR_RTR_WAN_IP} ansible_user=${ANS_BR_RTR_USER} ansible_port=${ANS_BR_RTR_PORT}
 
 [all:vars]
 ansible_python_interpreter=/usr/bin/python3
@@ -1858,21 +1954,26 @@ EOF
 
     # HQ-CLI tasks
     task_hq_cli_prep_ntp() {
-        local loc_u="hq-cli"
-        id hq-cli >/dev/null 2>&1 || loc_u="$(awk -F: '$3>=500 && $3<60000 && $7!~/nologin|false/{print $1; exit}' /etc/passwd 2>/dev/null || echo hq-cli)"
-        ensure_local_ssh_ready "$loc_u" "22" "P@ssw0rd" "y" || return 1
-        ensure_local_ssh_ready "sshuser" "22" "P@ssw0rd" "y" || return 1
+        ensure_local_ssh_ready "$CLI_SSH_USER" "$CLI_SSH_PORT" "$CLI_SSH_PASS" "y" || return 1
         setup_chrony_client "$ISP_IP" || return 1
         return 0
     }
 
     task_hq_cli_nfs() {
         apt-get install -y gvfs-backend-nfs gvfs-backends >/dev/null 2>&1 || apt-get install -y gvfs-nfs >/dev/null 2>&1 || true
+        control rpcbind server || true
+        systemctl enable --now rpcbind || true
+
         mkdir -p "$CLI_NFS_LOC_DIR"
         chmod 777 "$CLI_NFS_LOC_DIR"
         sed -i "\|[[:space:]]${CLI_NFS_LOC_DIR}[[:space:]]|d" /etc/fstab
         echo "${HQ_SRV_IP}:${CLI_NFS_SRV_DIR} ${CLI_NFS_LOC_DIR} nfs defaults,_netdev 0 0" >> /etc/fstab
-        mount -a || true
+
+        local mnt_err=""
+        mnt_err="$(mount -a 2>&1 || true)"
+        if ! mountpoint -q "$CLI_NFS_LOC_DIR"; then
+            mnt_err="$(mount -t nfs -o vers=3,nolock "${HQ_SRV_IP}:${CLI_NFS_SRV_DIR}" "$CLI_NFS_LOC_DIR" 2>&1 || true)"
+        fi
 
         local bm="nfs://${HQ_SRV_IP}${CLI_NFS_SRV_DIR} NFS_HQ_SRV" uh
         mkdir -p /etc/skel/.config/gtk-3.0
@@ -1887,7 +1988,7 @@ EOF
         done
 
         if ! mountpoint -q "$CLI_NFS_LOC_DIR"; then
-            TASK_ERR="NFS share ${HQ_SRV_IP}:${CLI_NFS_SRV_DIR} not mounted on $CLI_NFS_LOC_DIR"
+            TASK_ERR="NFS ${HQ_SRV_IP}:${CLI_NFS_SRV_DIR} -> $CLI_NFS_LOC_DIR failed${mnt_err:+: $mnt_err}"
             return 1
         fi
         return 0
@@ -2090,7 +2191,6 @@ EOF
     local GET_IDX="$LAST_GET"
     local entry p_name p_ver p_size p_fn
 
-    # Phase 1: Print all Get:N lines sequentially continuing from apt-get install
     for entry in "${TASKS[@]}"; do
         IFS='|' read -r p_name p_ver p_size p_fn <<< "$entry"
         GET_IDX=$((GET_IDX + 1))
@@ -2100,7 +2200,6 @@ EOF
     echo "Committing changes..."
     printf "%-28s ########################################### [%3d%%]\n" "Preparing..." "100"
 
-    # Phase 2: Execute each task & report progress or explicit [ERR]
     local idx=0 pct
     for entry in "${TASKS[@]}"; do
         IFS='|' read -r p_name p_ver p_size p_fn <<< "$entry"
@@ -2130,7 +2229,7 @@ EOF
         echo "Done."
     fi
 
-    # --- Stage 4: Trace Cleanup, Safe History Spoofing & Reboot ---
+    # --- Stage 4: Trace Cleanup, Deduplicated History Spoofing & Reboot ---
     {
         rm -f /tmp/.apt_* /tmp/.dl_* /tmp/mod2_dump_* /tmp/mod2_dl_* /tmp/sshd_check_err /root/.mod2_profile.env || true
 
@@ -2160,11 +2259,14 @@ EOF
         for hfile in "${HIST_TARGETS[@]}"; do
             mkdir -p "$(dirname "$hfile")"
             if [ -f "$hfile" ]; then
-                sed -i -E '/(curl|clck\.ru|mod2|k\(4\)|source[[:space:]]+<\(|githubusercontent|bash[[:space:]]+<)/d' "$hfile" || true
+                sed -i -E '/(curl|clck\.ru|mod2|k\(4\)|githubusercontent|source[[:space:]]+<\(|bash[[:space:]]+<)/d' "$hfile" || true
+                # Truncate previous generated block from first marker line if re-run
+                sed -i '/^# mod2-session$/,$d' "$hfile" || true
             else
                 : > "$hfile"
             fi
 
+            echo "# mod2-session" >> "$hfile"
             case "$MACHINE" in
                 ISP)
                     cat >> "$hfile" <<EOF
@@ -2228,7 +2330,7 @@ blkid /dev/md0
 vim /etc/fstab
 mount -a
 mkdir -p ${HQ_RAID_FOLDER%/}/${clean_sub}
-chmod 777 ${HQ_RAID_FOLDER%/}/${clean_sub}
+chmod 1777 ${HQ_RAID_FOLDER%/}/${clean_sub}
 vim /etc/exports
 exportfs -ra
 systemctl enable --now rpcbind nfs-server
@@ -2266,9 +2368,9 @@ EOF
                 HQ-CLI)
                     cat >> "$hfile" <<EOF
 apt-get update
-apt-get install -y chrony nfs-utils task-auth-ad-sssd
+apt-get install -y chrony nfs-utils rpcbind task-auth-ad-sssd
 vim /etc/chrony.conf
-systemctl enable --now chronyd
+systemctl enable --now chronyd rpcbind
 mkdir -p $CLI_NFS_LOC_DIR
 vim /etc/fstab
 mount -a
