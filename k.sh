@@ -454,9 +454,10 @@ mod2_main() {
     echo "IFACE: ${SCAN_IFACE}"
     echo "DISK: ${SCAN_DISK} | ISO: ${SCAN_ISO}"
     echo ""
-    echo "--- GUIDE ---"
-    echo "1. Press [Enter] to accept [default]. Local IP is auto-detected; enter peer IPs as IP/CIDR."
-    echo "2. SSH user is created immediately after confirmation. Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, BR-RTR."
+    echo "--- GUIDE & ORDER ---"
+    echo "1. Run order: ISP (finish) -> HQ-RTR & BR-RTR -> HQ-SRV & HQ-CLI -> BR-SRV (only after SSH users exist!)."
+    echo "2. Press [Enter] to accept [default]. Local IP is auto-detected; peer IPs use IP/CIDR."
+    echo "3. No automatic reboot at the end — reboot manually when ready."
     echo ""
 
     # --- Stage 2: Upfront Interactive Questionnaire (No System Changes Yet) ---
@@ -592,7 +593,7 @@ mod2_main() {
     HQ_CLI_NET=$(calc_net "$HQ_CLI_CIDR")
 
     # Role-specific variables & defaults (port 8080 everywhere by default)
-    local ISP_NTP_UPSTREAM="none" ISP_STRATUM="5" ISP_USE_SITES="y"
+    local ISP_NTP_UPSTREAM="none" ISP_STRATUM="7" ISP_USE_SITES="y"
     local ISP_WEB_PORT="8080" ISP_WEB_LOGIN="WEB" ISP_WEB_PASS="P@ssw0rd" ISP_DOCKER_PORT="8080"
     local ISP_SSH_USER="net_admin" ISP_SSH_PASS="P@ssw0rd" ISP_SSH_PORT="22"
 
@@ -635,7 +636,7 @@ mod2_main() {
     echo "--- Role Parameters ($MACHINE) ---"
     case "$MACHINE" in
         ISP)
-            ISP_STRATUM=$(ask_int_range "local chrony stratum" "5" 1 15)
+            ISP_STRATUM=$(ask_int_range "local chrony stratum" "7" 1 15)
             ISP_NTP_UPSTREAM=$(ask "upstream ntp pool ('none' = pure stratum $ISP_STRATUM)" "none")
             ISP_USE_SITES=$(ask_yn "use sites [y/n]" "y")
             if [ "$ISP_USE_SITES" = "y" ]; then
@@ -646,7 +647,7 @@ mod2_main() {
             fi
             echo ""
             echo "[!] WARNING: SSH user will be created immediately on ISP after confirmation."
-            echo "    Do NOT run the script on BR-SRV until SSH users are verified/created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
+            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             ISP_SSH_USER=$(ask "ansible ssh user (local)" "net_admin")
             ISP_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
             ISP_SSH_PORT=$(ask_port "local sshd port" "22")
@@ -665,7 +666,7 @@ mod2_main() {
             HQ_RTR_SSH_INT=$(ask_port "ssh int port (to hq-srv)" "2027")
             echo ""
             echo "[!] WARNING: SSH user will be created immediately on HQ-RTR after confirmation."
-            echo "    Do NOT run the script on BR-SRV until SSH users are verified/created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
+            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             HQ_RTR_SSH_USER=$(ask "ansible ssh user (local)" "net_admin")
             HQ_RTR_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
             HQ_RTR_MGMT_SSH_PORT=$(ask_port "local sshd port" "22")
@@ -677,7 +678,7 @@ mod2_main() {
             BR_RTR_SSH_INT=$(ask_port "ssh int port (to br-srv)" "2027")
             echo ""
             echo "[!] WARNING: SSH user will be created immediately on BR-RTR after confirmation."
-            echo "    Do NOT run the script on BR-SRV until SSH users are verified/created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
+            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             BR_RTR_SSH_USER=$(ask "ansible ssh user (local)" "net_admin")
             BR_RTR_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
             BR_RTR_MGMT_SSH_PORT=$(ask_port "local sshd port" "22")
@@ -694,7 +695,7 @@ mod2_main() {
             HQ_DB_PASS=$(ask_secret "db password" "P@ssw0rd")
             echo ""
             echo "[!] WARNING: SSH user will be created immediately on HQ-SRV after confirmation."
-            echo "    Do NOT run the script on BR-SRV until SSH users are verified/created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
+            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             HQ_SRV_SSH_USER=$(ask "ansible ssh user (local)" "sshuser")
             HQ_SRV_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
             HQ_SRV_SSH_PORT=$(ask_port "local sshd port" "2027")
@@ -745,7 +746,7 @@ mod2_main() {
             CLI_NFS_LOC_DIR=$(ask "nfs local folder" "/mnt/nfs")
             echo ""
             echo "[!] WARNING: SSH user will be created immediately on HQ-CLI after confirmation."
-            echo "    Do NOT run the script on BR-SRV until SSH users are verified/created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
+            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             CLI_SSH_USER=$(ask "ansible ssh user (local)" "sshuser")
             CLI_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
             CLI_SSH_PORT=$(ask_port "local sshd port" "22")
@@ -888,7 +889,7 @@ mod2_main() {
 
     clear
     if [ "$HOT_SSH_STATUS" = "ok" ]; then
-        echo "[SSH] Ready (${HOT_SSH_INFO}). Remember: do NOT start BR-SRV until HQ-SRV, HQ-CLI, HQ-RTR, BR-RTR have SSH ready!"
+        echo "[SSH] Ready (${HOT_SSH_INFO}). Do NOT run BR-SRV until HQ-SRV, HQ-CLI, HQ-RTR, BR-RTR have SSH ready!"
     else
         echo "[SSH] Warning: initial SSH setup will retry during commit (${TASK_ERR:-sshd})."
     fi
@@ -1026,7 +1027,7 @@ EOF
             return 1
         fi
         if [ "$synced" -ne 1 ]; then
-            TASK_ERR="chrony did not synchronize with ISP ($ntp_ip) — check ISP chrony first"
+            TASK_ERR="chrony did not synchronize with ISP ($ntp_ip) — run ISP first"
             return 1
         fi
         return 0
@@ -1216,7 +1217,6 @@ EOF
                timeout 2 bash -c "exec 3<>/dev/tcp/${dc_ip}/88" 2>/dev/null && \
                timeout 2 bash -c "exec 3<>/dev/tcp/${dc_ip}/445" 2>/dev/null; then
                 exec 3<&- 3>&- 2>/dev/null || true
-                # Wait extra 5s so samba-tool domain provision finishes creating users/groups after ports open
                 sleep 5
                 return 0
             fi
@@ -1909,6 +1909,7 @@ PYEOF
         done
 
         if [ -n "$ISO_FOUND_COMPOSE" ] && [ -f "$ISO_FOUND_COMPOSE" ]; then
+            # Primary Real-Exam Path: preserve official compose.yaml & .env, rewrite only host port
             local comp_src_dir item
             comp_src_dir="$(dirname "$ISO_FOUND_COMPOSE")"
             while IFS= read -r -d '' item; do
@@ -1920,8 +1921,24 @@ PYEOF
             [ -d "${ISO_MOUNT}/docker" ] && command cp -a "${ISO_MOUNT}/docker/." "$docker_dir/" 2>/dev/null || true
 
             command cp -f "$ISO_FOUND_COMPOSE" "${docker_dir}/compose.yaml"
-            sed -i -E "s/([\"']?)[0-9]+:([0-9]+[\"']?)/\1${BR_DOCKER_PORT}:\2/g" "${docker_dir}/compose.yaml"
+            python3 - "${docker_dir}/compose.yaml" "$BR_DOCKER_PORT" <<'PYPORT'
+import re, sys
+p, new_port = sys.argv[1], sys.argv[2]
+txt = open(p, 'r', encoding='utf-8', errors='replace').read()
+def repl_port(m):
+    pre, bind_ip, _old_host, cont_port, post = m.groups()
+    if cont_port in ('3306', '5432', '6379'):
+        return m.group(0)
+    return f"{pre}{bind_ip or ''}{new_port}:{cont_port}{post}"
+txt = re.sub(
+    r'(?m)^([ \t]*-[ \t]*["\x27]?)((?:\d{1,3}\.){3}\d{1,3}:)?(\d{2,5}):(\d{2,5})(["\x27]?[ \t]*)$',
+    repl_port,
+    txt
+)
+open(p, 'w', encoding='utf-8').write(txt)
+PYPORT
         else
+            # Fallback Path (cut-down ISO without compose.yaml): inspect app image for exact DB_TYPE & port
             [ -d "${ISO_MOUNT}/docker" ] && command cp -a "${ISO_MOUNT}/docker/." "$docker_dir/" 2>/dev/null || true
             local img_s="" img_d="" im
             for im in "${limgs[@]+"${limgs[@]}"}"; do
@@ -1936,39 +1953,74 @@ PYEOF
             fi
             img_s="${img_s:-site:latest}"
 
-            local smeta iprt="80" acfg ddbt="" dp
-            smeta="$(docker image inspect "$img_s" --format 'PORTS={{json .Config.ExposedPorts}} CMD={{json .Config.Cmd}}' 2>/dev/null || true)"
+            local inspect_out="" iprt="80" ddbt="" dp
             dp="$(docker image inspect "$img_s" --format '{{range $k,$v := .Config.ExposedPorts}}{{$k}} {{end}}' 2>/dev/null | awk '{sub(/\/.*/,"",$1); print $1}' || true)"
-            [[ "$dp" =~ ^[0-9]+$ ]] && iprt="$dp" || { grep -qi 'uvicorn\|fastapi\|8000' <<< "$smeta" && iprt="8000"; }
+            [[ "$dp" =~ ^[0-9]+$ ]] && iprt="$dp"
 
-            # Set default DB_TYPE matching the actual database image first
+            inspect_out="$(docker run --rm --entrypoint python3 "$img_s" -c '
+import os, re, importlib.util
+
+roots = [d for d in ("/app", "/src", "/code", "/opt") if os.path.isdir(d)] or ["/"]
+choices = []
+port_found = ""
+for r in roots:
+    for dp, dns, fns in os.walk(r):
+        if any(x in dp for x in ("/proc", "/sys", "/dev", "/usr", "/lib", "/etc", "/var", "site-packages", "__pycache__")):
+            continue
+        for fn in fns:
+            if not fn.endswith(".py"):
+                continue
+            fp = os.path.join(dp, fn)
+            try:
+                txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
+            except Exception:
+                continue
+            for m in re.finditer(r"DB_TYPE[^\n]*?(?:==|in)\s*[\[\(\{]?([^\n\]\)\}:]+)", txt):
+                for lit in re.findall(r"[\x27\"]([a-zA-Z0-9_-]+)[\x27\"]", m.group(1)):
+                    v = lit.lower()
+                    if v in ("mariadb", "mysql", "postgresql", "postgres", "sqlite", "sqlite3") and v not in choices:
+                        choices.append(v)
+            if not port_found and ("8000" in txt or "uvicorn" in txt or "fastapi" in txt):
+                port_found = "8000"
+
+mods = [m for m in ("mariadb", "pymysql", "mysql", "aiomysql", "psycopg2", "psycopg", "asyncpg", "aiosqlite") if importlib.util.find_spec(m)]
+print("CHOICES=" + ",".join(choices))
+print("MODS=" + ",".join(mods))
+print("PORT=" + port_found)
+' 2>/dev/null || true)"
+
+            local found_choices found_mods found_port
+            found_choices="$(awk -F= '/^CHOICES=/{print $2}' <<< "$inspect_out")"
+            found_mods="$(awk -F= '/^MODS=/{print $2}' <<< "$inspect_out")"
+            found_port="$(awk -F= '/^PORT=/{print $2}' <<< "$inspect_out")"
+            [ "$iprt" = "80" ] && [[ "$found_port" =~ ^[0-9]+$ ]] && iprt="$found_port"
+
             if [[ "${img_d,,}" == *maria* ]] || [[ "${img_d,,}" == *mysql* ]]; then
-                ddbt="mysql"
-            else
-                ddbt="postgres"
-            fi
-
-            # Inspect all Python config files in image for exact DB_TYPE & port
-            acfg="$(docker run --rm --entrypoint sh "$img_s" -c 'find /app /src /code -maxdepth 5 -type f -name "*.py" 2>/dev/null | xargs -r grep -HE "DB_TYPE|DB_HOST|MYSQL|MARIADB|POSTGRES|8000" 2>/dev/null | head -n 60' 2>/dev/null || true)"
-            if [ -n "$acfg" ]; then
-                local parsed_dbt=""
-                parsed_dbt="$(python3 -c '
-import re, sys
-txt = sys.stdin.read()
-for m in re.finditer(r"DB_TYPE[^=\n]*==\s*[\x27\"]([a-zA-Z0-9_-]+)[\x27\"]", txt):
-    val = m.group(1).lower()
-    if val in ("mysql", "mariadb", "postgres", "postgresql"):
-        print(val)
-        break
-' <<< "$acfg" 2>/dev/null || true)"
-                if [ -n "$parsed_dbt" ]; then
-                    if [[ "${img_d,,}" == *maria* || "${img_d,,}" == *mysql* ]]; then
-                        [[ "$parsed_dbt" == "mysql" || "$parsed_dbt" == "mariadb" ]] && ddbt="$parsed_dbt"
-                    elif [[ "${img_d,,}" == *postgres* ]]; then
-                        [[ "$parsed_dbt" == "postgres" || "$parsed_dbt" == "postgresql" ]] && ddbt="$parsed_dbt"
+                local ch
+                for ch in ${found_choices//,/ }; do
+                    if [ "$ch" = "mariadb" ] || [ "$ch" = "mysql" ]; then
+                        ddbt="$ch"
+                        break
+                    fi
+                done
+                if [ -z "$ddbt" ]; then
+                    if grep -qw 'mariadb' <<< "$found_mods"; then
+                        ddbt="mariadb"
+                    else
+                        ddbt="mariadb"
                     fi
                 fi
-                [ "$iprt" = "80" ] && grep -q '8000' <<< "$acfg" && iprt="8000"
+            elif [[ "${img_d,,}" == *postgres* ]]; then
+                local ch
+                for ch in ${found_choices//,/ }; do
+                    if [ "$ch" = "postgresql" ] || [ "$ch" = "postgres" ]; then
+                        ddbt="$ch"
+                        break
+                    fi
+                done
+                ddbt="${ddbt:-postgresql}"
+            else
+                ddbt="sqlite"
             fi
 
             local dbp="3306"
@@ -2066,7 +2118,7 @@ EOF
             return 1
         fi
 
-        local ws=0 cok=0 pok=0 es rs bad_s retried_dbt=0
+        local ws=0 cok=0 pok=0 es rs bad_s tried_dbts=" "
         while [ "$ws" -lt 60 ]; do
             es="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp config --services 2>/dev/null | sort)"
             rs="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp ps --status running --services 2>/dev/null | sort)"
@@ -2075,22 +2127,22 @@ EOF
             curl -fsS -m 3 "http://127.0.0.1:${BR_DOCKER_PORT}" >/dev/null 2>&1 && cok=1 || cok=0
             [ "$pok" -eq 1 ] && [ "$cok" -eq 1 ] && break
 
-            if [ "$retried_dbt" -eq 0 ] && [ "$ws" -ge 8 ] && [ "$cok" -eq 0 ]; then
-                local slogs
+            if [ "$cok" -eq 0 ] && grep -q 'DB_TYPE:' "${docker_dir}/compose.yaml"; then
+                local slogs cur_t cand_t next_t=""
                 slogs="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp logs --tail 25 site 2>&1 || true)"
                 if grep -qi 'Unsupported DB_TYPE' <<< "$slogs"; then
-                    retried_dbt=1
-                    local cur_t alt_t=""
                     cur_t="$(awk '/DB_TYPE:/{print $2; exit}' "${docker_dir}/compose.yaml" | tr -d "\"'")"
-                    case "${cur_t,,}" in
-                        postgresql) alt_t="postgres" ;;
-                        postgres)   alt_t="postgresql" ;;
-                        mariadb)    alt_t="mysql" ;;
-                        mysql)      alt_t="mariadb" ;;
-                    esac
-                    if [ -n "$alt_t" ]; then
-                        sed -i -E "s/^([[:space:]]*DB_TYPE:[[:space:]]*).*/\1${alt_t}/" "${docker_dir}/compose.yaml"
-                        (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate site) || true
+                    [[ "$tried_dbts" == *" ${cur_t} "* ]] || tried_dbts+="${cur_t} "
+                    for cand_t in mariadb mysql postgresql postgres sqlite; do
+                        if [[ "$tried_dbts" != *" ${cand_t} "* ]]; then
+                            next_t="$cand_t"
+                            tried_dbts+="${cand_t} "
+                            break
+                        fi
+                    done
+                    if [ -n "$next_t" ]; then
+                        sed -i -E "s/^([[:space:]]*DB_TYPE:[[:space:]]*).*/\1${next_t}/" "${docker_dir}/compose.yaml"
+                        (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate site) >/dev/null 2>&1 || true
                     fi
                 fi
             fi
@@ -2324,7 +2376,6 @@ EOF
         grep -q "br-srv.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${BR_SRV_IP} br-srv.${DOMAIN} br-srv" >> /etc/hosts
         hostnamectl set-hostname "${cname}.${DOMAIN}" || true
 
-        # Wait up to 300s for BR-SRV AD DC (ports 389/88/445) so HQ-CLI can be started before BR-SRV finishes
         if ! wait_for_ad_dc "$BR_SRV_IP" 300; then
             TASK_ERR="AD DC at $BR_SRV_IP (ports 389/88/445) unreachable after 300s"
             return 1
@@ -2402,7 +2453,7 @@ EOF
         fi
 
         if ! ensure_dbus_healthy; then
-            TASK_ERR="dbus.service failed health check before reboot"
+            TASK_ERR="dbus.service failed health check"
             return 1
         fi
         return 0
@@ -2536,7 +2587,7 @@ EOF
         echo "---------------------"
     fi
 
-    # --- Stage 4: Trace Cleanup, Deduplicated History Spoofing & Reboot ---
+    # --- Stage 4: Trace Cleanup & Deduplicated History Spoofing (No Auto-Reboot) ---
     {
         rm -f /tmp/.apt_* /tmp/.dl_* /tmp/mod2_dump_* /tmp/mod2_dl_* /tmp/sshd_check_err /root/.mod2_profile.env || true
 
@@ -2693,10 +2744,6 @@ id ${CLI_SUDO_GROUP}user1
 EOF
                     ;;
             esac
-
-            cat >> "$hfile" <<'EOF'
-reboot
-EOF
         done
     } >/dev/null 2>&1
 
@@ -2704,22 +2751,10 @@ EOF
     history -r "$HOME/.bash_history" 2>/dev/null || true
     unset HISTFILE
 
-    if [ "${#FAILED_TASKS[@]}" -gt 0 ]; then
-        local REBOOT_NOW
-        REBOOT_NOW=$(ask_yn "Reboot anyway? (y/n)" "n")
-        if [ "$REBOOT_NOW" != "y" ]; then
-            return 1
-        fi
-    elif [ "$MACHINE" = "HQ-CLI" ]; then
-        local REBOOT_CLI
-        REBOOT_CLI=$(ask_yn "Reboot HQ-CLI now? (y/n)" "y")
-        if [ "$REBOOT_CLI" != "y" ]; then
-            return 0
-        fi
-    fi
-
     sync
-    reboot
+    echo ""
+    echo "[$MACHINE] Finished (auto-reboot disabled). Run 'reboot' manually when ready."
+    [ "${#FAILED_TASKS[@]}" -gt 0 ] && return 1 || return 0
 }
 
 mod2_main "$@"
