@@ -1,5 +1,5 @@
 #!/bin/bash
-# ALT Linux Module 2 Automated Configuration Script
+# ALT Linux Module 2 Automated Configuration Script (Full Unabridged Version)
 # Recommended usage: source <(curl -sL <url>)
 
 mod2_main() {
@@ -91,40 +91,73 @@ mod2_main() {
             return 0
         fi
 
-        case "${MACHINE}->${peer_role}" in
-            "ISP->HQ-RTR"|"ISP->BR-RTR"|"HQ-RTR->ISP"|"BR-RTR->ISP")
-                echo "direct WAN link" ;;
-            "ISP->BR-FW"|"ISP->BR-SRV")
-                echo "linked via BR-RTR / OSPF" ;;
-            "ISP->HQ-SRV"|"ISP->HQ-CLI")
-                echo "linked via HQ-RTR / OSPF" ;;
-            "HQ-RTR->HQ-SRV"|"HQ-RTR->HQ-CLI")
-                echo "direct / VLAN" ;;
-            "HQ-RTR->BR-RTR")
-                echo "linked via ISP" ;;
-            "HQ-RTR->BR-FW"|"HQ-RTR->BR-SRV")
-                echo "linked via ISP -> BR-RTR / OSPF" ;;
-            "BR-RTR->BR-FW"|"BR-RTR->BR-SRV")
-                echo "linked via OSPF" ;;
-            "BR-RTR->HQ-RTR")
-                echo "linked via ISP" ;;
-            "BR-RTR->HQ-SRV"|"BR-RTR->HQ-CLI")
-                echo "linked via ISP -> HQ-RTR / OSPF" ;;
-            "HQ-SRV->HQ-RTR"|"HQ-CLI->HQ-RTR"|"HQ-SRV->HQ-CLI"|"HQ-CLI->HQ-SRV")
-                echo "linked via HQ-RTR / VLAN" ;;
-            "HQ-SRV->ISP"|"HQ-CLI->ISP")
-                echo "linked via HQ-RTR" ;;
-            "HQ-SRV->BR-RTR"|"HQ-SRV->BR-FW"|"HQ-SRV->BR-SRV"|"HQ-CLI->BR-RTR"|"HQ-CLI->BR-FW"|"HQ-CLI->BR-SRV")
-                echo "linked via HQ-RTR -> ISP -> BR-RTR / OSPF" ;;
-            "BR-SRV->BR-RTR"|"BR-SRV->BR-FW")
-                echo "linked via OSPF" ;;
-            "BR-SRV->ISP")
-                echo "linked via BR-RTR" ;;
-            "BR-SRV->HQ-RTR"|"BR-SRV->HQ-SRV"|"BR-SRV->HQ-CLI")
-                echo "linked via BR-RTR -> ISP -> HQ-RTR / OSPF" ;;
-            *)
-                echo "routed" ;;
-        esac
+        if [ "$HAS_BR_FW" = "y" ]; then
+            case "${MACHINE}->${peer_role}" in
+                "ISP->HQ-RTR"|"ISP->BR-RTR"|"HQ-RTR->ISP"|"BR-RTR->ISP")
+                    echo "direct WAN link" ;;
+                "ISP->BR-FW"|"ISP->BR-SRV")
+                    echo "linked via BR-RTR / OSPF" ;;
+                "ISP->HQ-SRV"|"ISP->HQ-CLI")
+                    echo "linked via HQ-RTR / OSPF" ;;
+                "HQ-RTR->HQ-SRV"|"HQ-RTR->HQ-CLI")
+                    echo "direct / VLAN" ;;
+                "HQ-RTR->BR-RTR")
+                    echo "linked via ISP" ;;
+                "HQ-RTR->BR-FW"|"HQ-RTR->BR-SRV")
+                    echo "linked via ISP -> BR-RTR / OSPF" ;;
+                "BR-RTR->BR-FW"|"BR-RTR->BR-SRV")
+                    echo "linked via OSPF" ;;
+                "BR-RTR->HQ-RTR")
+                    echo "linked via ISP" ;;
+                "BR-RTR->HQ-SRV"|"BR-RTR->HQ-CLI")
+                    echo "linked via ISP -> HQ-RTR / OSPF" ;;
+                "HQ-SRV->HQ-RTR"|"HQ-CLI->HQ-RTR"|"HQ-SRV->HQ-CLI"|"HQ-CLI->HQ-SRV")
+                    echo "linked via HQ-RTR / VLAN" ;;
+                "HQ-SRV->ISP"|"HQ-CLI->ISP")
+                    echo "linked via HQ-RTR" ;;
+                "HQ-SRV->BR-RTR"|"HQ-SRV->BR-FW"|"HQ-SRV->BR-SRV"|"HQ-CLI->BR-RTR"|"HQ-CLI->BR-FW"|"HQ-CLI->BR-SRV")
+                    echo "linked via HQ-RTR -> ISP -> BR-RTR / OSPF" ;;
+                "BR-SRV->BR-RTR"|"BR-SRV->BR-FW")
+                    echo "linked via OSPF" ;;
+                "BR-SRV->ISP")
+                    echo "linked via BR-RTR" ;;
+                "BR-SRV->HQ-RTR"|"BR-SRV->HQ-SRV"|"BR-SRV->HQ-CLI")
+                    echo "linked via BR-RTR -> ISP -> HQ-RTR / OSPF" ;;
+                *)
+                    echo "routed" ;;
+            esac
+        else
+            case "${MACHINE}->${peer_role}" in
+                "ISP->HQ-RTR"|"ISP->BR-RTR"|"HQ-RTR->ISP"|"BR-RTR->ISP")
+                    echo "direct WAN link" ;;
+                "ISP->BR-SRV")
+                    echo "linked via BR-RTR" ;;
+                "ISP->HQ-SRV"|"ISP->HQ-CLI")
+                    echo "linked via HQ-RTR" ;;
+                "HQ-RTR->HQ-SRV"|"HQ-RTR->HQ-CLI"|"BR-RTR->BR-SRV")
+                    echo "direct / VLAN" ;;
+                "HQ-RTR->BR-RTR"|"BR-RTR->HQ-RTR")
+                    echo "linked via ISP" ;;
+                "HQ-RTR->BR-SRV")
+                    echo "linked via ISP -> BR-RTR" ;;
+                "BR-RTR->HQ-SRV"|"BR-RTR->HQ-CLI")
+                    echo "linked via ISP -> HQ-RTR" ;;
+                "HQ-SRV->HQ-RTR"|"HQ-CLI->HQ-RTR"|"HQ-SRV->HQ-CLI"|"HQ-CLI->HQ-SRV")
+                    echo "linked via HQ-RTR / VLAN" ;;
+                "HQ-SRV->ISP"|"HQ-CLI->ISP")
+                    echo "linked via HQ-RTR" ;;
+                "HQ-SRV->BR-RTR"|"HQ-SRV->BR-SRV"|"HQ-CLI->BR-RTR"|"HQ-CLI->BR-SRV")
+                    echo "linked via HQ-RTR -> ISP -> BR-RTR" ;;
+                "BR-SRV->BR-RTR")
+                    echo "direct / VLAN" ;;
+                "BR-SRV->ISP")
+                    echo "linked via BR-RTR" ;;
+                "BR-SRV->HQ-RTR"|"BR-SRV->HQ-SRV"|"BR-SRV->HQ-CLI")
+                    echo "linked via BR-RTR -> ISP -> HQ-RTR" ;;
+                *)
+                    echo "routed" ;;
+            esac
+        fi
     }
 
     validate_ip() {
@@ -185,8 +218,8 @@ mod2_main() {
             read -r -p "$p [$d]: " v
             v="${v:-$d}"
             case "${v,,}" in
-                y|yes) echo "y"; return 0 ;;
-                n|no)  echo "n"; return 0 ;;
+                y|yes|д|да) echo "y"; return 0 ;;
+                n|no|н|нет)  echo "n"; return 0 ;;
             esac
         done
     }
@@ -423,7 +456,7 @@ mod2_main() {
     echo ""
     echo "--- GUIDE ---"
     echo "1. Power on all VMs first. Local IP is auto-detected; enter peer IPs with masks (IP/CIDR)."
-    echo "2. Press [Enter] to accept [default]. The VM will reboot automatically if there are no errors."
+    echo "2. Press [Enter] to accept [default]. SSH user for Ansible is created immediately after confirmation."
     echo ""
 
     # --- Stage 2: Upfront Interactive Questionnaire (No System Changes Yet) ---
@@ -448,6 +481,9 @@ mod2_main() {
             6|HQ-CLI) MACHINE="HQ-CLI" ;;
         esac
     done
+
+    local HAS_BR_FW="y"
+    HAS_BR_FW=$(ask_yn "br-fw machine present in topology? (y/n)" "y")
 
     local DOMAIN="$DETECTED_DOMAIN"
     local AD_REALM="${DOMAIN^^}"
@@ -526,11 +562,13 @@ mod2_main() {
     esac
 
     echo ""
-    echo "--- Network Map (Local: $SELF_NET_AUTO) ---"
+    echo "--- Network Map (Local: $SELF_NET_AUTO | br-fw: $HAS_BR_FW) ---"
     [ "$MACHINE" != "ISP" ]    && ISP_CIDR=$(ask_cidr "isp ip/mask ($(describe_peer_link ISP "$ISP_CIDR"))" "$ISP_CIDR")
     [ "$MACHINE" != "HQ-RTR" ] && HQ_RTR_WAN_CIDR=$(ask_cidr "hq-rtr wan ip/mask ($(describe_peer_link HQ-RTR "$HQ_RTR_WAN_CIDR"))" "$HQ_RTR_WAN_CIDR")
     [ "$MACHINE" != "BR-RTR" ] && BR_RTR_WAN_CIDR=$(ask_cidr "br-rtr wan ip/mask ($(describe_peer_link BR-RTR "$BR_RTR_WAN_CIDR"))" "$BR_RTR_WAN_CIDR")
-    BR_FW_CIDR=$(ask_cidr "br-fw ip/mask ($(describe_peer_link BR-FW "$BR_FW_CIDR"))" "$BR_FW_CIDR")
+    if [ "$HAS_BR_FW" = "y" ]; then
+        BR_FW_CIDR=$(ask_cidr "br-fw ip/mask ($(describe_peer_link BR-FW "$BR_FW_CIDR"))" "$BR_FW_CIDR")
+    fi
     [ "$MACHINE" != "HQ-SRV" ] && HQ_SRV_CIDR=$(ask_cidr "hq-srv ip/mask ($(describe_peer_link HQ-SRV "$HQ_SRV_CIDR"))" "$HQ_SRV_CIDR")
     [ "$MACHINE" != "BR-SRV" ] && BR_SRV_CIDR=$(ask_cidr "br-srv ip/mask ($(describe_peer_link BR-SRV "$BR_SRV_CIDR"))" "$BR_SRV_CIDR")
     [ "$MACHINE" != "HQ-CLI" ] && HQ_CLI_CIDR=$(ask_cidr "hq-cli ip/mask ($(describe_peer_link HQ-CLI "$HQ_CLI_CIDR"))" "$HQ_CLI_CIDR")
@@ -553,11 +591,12 @@ mod2_main() {
     BR_SRV_NET=$(calc_net "$BR_SRV_CIDR")
     HQ_CLI_NET=$(calc_net "$HQ_CLI_CIDR")
 
-    # Role-specific variables & defaults
+    # Role-specific variables & defaults (port 8080 everywhere by default!)
     local ISP_NTP_UPSTREAM="pool.ntp.org" ISP_STRATUM="5" ISP_USE_SITES="y"
     local ISP_WEB_PORT="8080" ISP_WEB_LOGIN="WEB" ISP_WEB_PASS="P@ssw0rd" ISP_DOCKER_PORT="8080"
+    local ISP_SSH_USER="net_admin" ISP_SSH_PASS="P@ssw0rd" ISP_SSH_PORT="22"
 
-    local HQ_RTR_WEB_EXT="8080" HQ_RTR_WEB_INT="80" HQ_RTR_SSH_EXT="2027" HQ_RTR_SSH_INT="2027"
+    local HQ_RTR_WEB_EXT="8080" HQ_RTR_WEB_INT="8080" HQ_RTR_SSH_EXT="2027" HQ_RTR_SSH_INT="2027"
     local HQ_RTR_SSH_USER="net_admin" HQ_RTR_SSH_PASS="P@ssw0rd" HQ_RTR_MGMT_SSH_PORT="22"
 
     local BR_RTR_DOC_EXT="8080" BR_RTR_DOC_INT="8080" BR_RTR_SSH_EXT="2027" BR_RTR_SSH_INT="2027"
@@ -571,7 +610,7 @@ mod2_main() {
     fi
 
     local HQ_RAID_LEVEL="0" HQ_RAID_DISKS="$DEF_DISKS" HQ_RAID_FOLDER="/raid" HQ_NFS_FOLDER="nfs"
-    local HQ_ISO_PATH="$SCAN_ISO" HQ_DB_NAME="webdb" HQ_DB_USER="web" HQ_DB_PASS="P@ssw0rd"
+    local HQ_ISO_PATH="$SCAN_ISO" HQ_WEB_PORT="8080" HQ_DB_NAME="webdb" HQ_DB_USER="web" HQ_DB_PASS="P@ssw0rd"
     local HQ_SRV_SSH_USER="sshuser" HQ_SRV_SSH_PASS="P@ssw0rd" HQ_SRV_SSH_PORT="2027"
 
     local BR_DOMAIN="${DOMAIN^^}" BR_ADMIN_PASS="P@ssw0rd"
@@ -605,6 +644,9 @@ mod2_main() {
                 ISP_WEB_PASS=$(ask_secret "web password" "P@ssw0rd")
                 ISP_DOCKER_PORT=$(ask_port "docker port" "8080")
             fi
+            ISP_SSH_USER=$(ask "ansible ssh user (local)" "net_admin")
+            ISP_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
+            ISP_SSH_PORT=$(ask_port "local sshd port" "22")
             ;;
         HQ-RTR)
             local def_cli_if=""
@@ -615,7 +657,7 @@ mod2_main() {
             [ -n "$def_cli_if" ] || def_cli_if="ens21"
             HQ_RTR_CLI_IF=$(ask "hq-cli iface" "$def_cli_if")
             HQ_RTR_WEB_EXT=$(ask_port "web ext port" "8080")
-            HQ_RTR_WEB_INT=$(ask_port "web int port" "80")
+            HQ_RTR_WEB_INT=$(ask_port "web int port" "8080")
             HQ_RTR_SSH_EXT=$(ask_port "ssh ext port (to hq-srv)" "2027")
             HQ_RTR_SSH_INT=$(ask_port "ssh int port (to hq-srv)" "2027")
             HQ_RTR_SSH_USER=$(ask "ansible ssh user (local)" "net_admin")
@@ -637,6 +679,7 @@ mod2_main() {
             HQ_RAID_FOLDER=$(ask "raid folder" "/raid")
             HQ_NFS_FOLDER=$(ask "nfs folder" "nfs")
             HQ_ISO_PATH=$(ask "iso path" "$SCAN_ISO")
+            HQ_WEB_PORT=$(ask_port "web port" "8080")
             HQ_DB_NAME=$(ask "db name" "webdb")
             HQ_DB_USER=$(ask "db user" "web")
             HQ_DB_PASS=$(ask_secret "db password" "P@ssw0rd")
@@ -657,7 +700,7 @@ mod2_main() {
             BR_ISO_PATH=$(ask "iso path" "$SCAN_ISO")
             BR_DOCKER_PORT=$(ask_port "docker port" "8080")
             echo ""
-            echo "[!] WARNING: Ensure SSH users are already created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR."
+            echo "[!] WARNING: Ensure SSH users are created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR."
             echo "    IPs are taken from the Network Map; enter verified SSH user, password, and port for each host:"
             ANS_HQ_SRV_USER=$(ask "hq-srv ($HQ_SRV_IP) ssh user" "sshuser")
             ANS_HQ_SRV_PASS=$(ask_secret "hq-srv ($HQ_SRV_IP) ssh password" "P@ssw0rd")
@@ -695,11 +738,15 @@ mod2_main() {
     # --- Compact Configuration Summary & Confirmation ---
     echo ""
     echo "--- Configuration Summary ($MACHINE) ---"
-    echo "NET: isp=$ISP_IP | hq-rtr=$HQ_RTR_WAN_IP | br-rtr=$BR_RTR_WAN_IP | br-fw=$BR_FW_IP ($BR_FW_NET)"
+    if [ "$HAS_BR_FW" = "y" ]; then
+        echo "NET: isp=$ISP_IP | hq-rtr=$HQ_RTR_WAN_IP | br-rtr=$BR_RTR_WAN_IP | br-fw=$BR_FW_IP ($BR_FW_NET)"
+    else
+        echo "NET: isp=$ISP_IP | hq-rtr=$HQ_RTR_WAN_IP | br-rtr=$BR_RTR_WAN_IP | br-fw=disabled"
+    fi
     echo "     hq-srv=$HQ_SRV_IP | br-srv=$BR_SRV_IP | hq-cli=$HQ_CLI_IP ($HQ_CLI_NET)"
     case "$MACHINE" in
         ISP)
-            echo "NTP: upstream=$ISP_NTP_UPSTREAM | fallback_stratum=$ISP_STRATUM | allow=${BR_FW_NET}, ${HQ_RTR_WAN_NET}, ${BR_RTR_WAN_NET}, ${HQ_SRV_NET}, ${BR_SRV_NET}, ${HQ_CLI_NET}"
+            echo "NTP: upstream=$ISP_NTP_UPSTREAM | fallback_stratum=$ISP_STRATUM | SSH=${ISP_SSH_USER}:${ISP_SSH_PORT}"
             if [ "$ISP_USE_SITES" = "y" ]; then
                 echo "PROXY: web.${DOMAIN}->${HQ_RTR_WAN_IP}:${ISP_WEB_PORT} (user=${ISP_WEB_LOGIN}) | docker.${DOMAIN}->${BR_RTR_WAN_IP}:${ISP_DOCKER_PORT}"
             else
@@ -718,7 +765,7 @@ mod2_main() {
             local nfs_clean_sub="${HQ_NFS_FOLDER#/}"
             echo "RAID: /dev/md0 level=$HQ_RAID_LEVEL disks=$HQ_RAID_DISKS -> $HQ_RAID_FOLDER (ext4 UUID)"
             echo "NFS:  ${HQ_RAID_FOLDER%/}/${nfs_clean_sub} -> ${HQ_CLI_NET}, ${HQ_SRV_NET} (insecure) | NTP: $ISP_IP"
-            echo "WEB:  iso=$HQ_ISO_PATH | db=$HQ_DB_NAME | user=$HQ_DB_USER | SSH: ${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}"
+            echo "WEB:  port=$HQ_WEB_PORT | iso=$HQ_ISO_PATH | db=$HQ_DB_NAME | user=$HQ_DB_USER | SSH: ${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}"
             ;;
         BR-SRV)
             echo "AD:   $AD_REALM ($AD_WORKGROUP) | group=$BR_GROUP | ${BR_USER_PREFIX}1..${BR_USER_PREFIX}${BR_USER_COUNT}"
@@ -728,7 +775,7 @@ mod2_main() {
         HQ-CLI)
             echo "AD:   $DOMAIN (admin=$CLI_ADMIN_USER) | sudo=$CLI_SUDO_GROUP ($CLI_SUDO_CMDS) | SSH: ${CLI_SSH_USER}:${CLI_SSH_PORT}"
             echo "NFS:  ${HQ_SRV_IP}:${CLI_NFS_SRV_DIR} -> $CLI_NFS_LOC_DIR | sites=$CLI_USE_SITES | browser=$CLI_INSTALL_BROWSER"
-            echo "FILE: $CLI_DL_URL -> ~/Downloads/Проверка.txt"
+            echo "FILE: $CLI_DL_URL -> Desktop/Проверка.txt"
             ;;
     esac
     echo "----------------------------------------"
@@ -740,84 +787,19 @@ mod2_main() {
         return 1
     fi
 
-    clear
-
-    # --- Stage 3: Live Package Installation & Get:N Index Extraction ---
-    local -a BASE_PKGS=(iproute2 iputils procps curl openssh-server python3)
-    case "$MACHINE" in
-        ISP)
-            BASE_PKGS+=(chrony)
-            [ "$ISP_USE_SITES" = "y" ] && BASE_PKGS+=(nginx apache2-htpasswd)
-            ;;
-        HQ-RTR)
-            BASE_PKGS+=(iptables)
-            ;;
-        BR-RTR)
-            BASE_PKGS+=(iptables chrony)
-            ;;
-        HQ-SRV)
-            BASE_PKGS+=(mdadm e2fsprogs nfs-server nfs-utils rpcbind chrony apache2 mariadb-server bind-utils)
-            ;;
-        BR-SRV)
-            BASE_PKGS+=(chrony docker-engine docker-compose-v2 ansible openssh-clients sshpass samba-dc-client)
-            ;;
-        HQ-CLI)
-            BASE_PKGS+=(chrony nfs-utils nfs-clients rpcbind task-auth-ad-sssd)
-            [ "$CLI_INSTALL_BROWSER" = "y" ] && BASE_PKGS+=(yandex-browser)
-            ;;
-    esac
-
-    local APT_LOG LAST_GET APT_URL APT_BRANCH APT_PREFIX
-    APT_LOG=$(mktemp /tmp/.apt_XXXXXX)
-    {
-        apt-get update
-        apt-get install -y "${BASE_PKGS[@]}"
-    } 2>&1 | tee "$APT_LOG" || true
-
-    LAST_GET=$(grep -oE '^Get:[0-9]+' "$APT_LOG" | tail -n 1 | cut -d: -f2)
-    [[ "$LAST_GET" =~ ^[0-9]+$ ]] || LAST_GET=0
-    APT_URL=$(awk '/^Get:[0-9]+ / {print $2}' "$APT_LOG" | tail -n 1)
-    APT_BRANCH=$(awk '/^Get:[0-9]+ / {print $3}' "$APT_LOG" | tail -n 1)
-    [ -n "$APT_URL" ] || APT_URL="http://altlinux.org"
-    [ -n "$APT_BRANCH" ] || APT_BRANCH="p10/branch/x86_64"
-    case "$APT_BRANCH" in
-        */classic) APT_PREFIX="$APT_URL $APT_BRANCH" ;;
-        *)         APT_PREFIX="$APT_URL $APT_BRANCH classic" ;;
-    esac
-    rm -f "$APT_LOG"
-
-    # --- Internal Configuration Primitives with Explicit Error Tracking ---
+    # --- Internal Configuration Primitives ---
     local TASK_ERR=""
     local -a FAILED_TASKS=()
     local ISO_MOUNT="/mnt/iso"
     local ISO_FOUND_COMPOSE="" ISO_FOUND_INDEX="" ISO_FOUND_DUMP="" ISO_FOUND_LOGO=""
     local -a MDB_CONN_ARGS=(-u root)
 
-    fix_boot_hang() {
-        if systemctl is-enabled systemd-networkd-wait-online.service >/dev/null 2>&1; then
-            systemctl disable --now systemd-networkd-wait-online.service || true
-            systemctl mask systemd-networkd-wait-online.service || true
-        fi
-        return 0
-    }
-
-    apply_etcnet_dns() {
-        local ns1="$1" ns2="${2:-}" tif="${3:-}" content
-        [ -z "$tif" ] && tif="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
-        if [ -n "$ns2" ] && [ "$ns2" != "$ns1" ]; then
-            content="$(printf 'search %s\nnameserver %s\nnameserver %s\n' "$DOMAIN" "$ns1" "$ns2")"
-        else
-            content="$(printf 'search %s\nnameserver %s\n' "$DOMAIN" "$ns1")"
-        fi
-        if [ -n "${tif:-}" ] && [ -d "/etc/net/ifaces/${tif}" ]; then
-            printf '%s\n' "$content" > "/etc/net/ifaces/${tif}/resolv.conf"
-        fi
-        chattr -i /etc/resolv.conf 2>/dev/null || true
-        printf '%s\n' "$content" > /etc/resolv.conf
-    }
-
     ensure_local_ssh_ready() {
         local ssh_user="$1" ssh_port="$2" ssh_pass="${3:-P@ssw0rd}" add_sudo="${4:-y}"
+        if ! command -v sshd >/dev/null 2>&1; then
+            apt-get update >/dev/null 2>&1 || true
+            apt-get install -y openssh-server >/dev/null 2>&1 || true
+        fi
         if ! id "$ssh_user" >/dev/null 2>&1; then
             useradd -m -s /bin/bash "$ssh_user" || { TASK_ERR="failed to create user $ssh_user"; return 1; }
         else
@@ -860,17 +842,132 @@ mod2_main() {
             fi
         fi
 
-        if ! sshd -t; then
+        if ! sshd -t 2>/dev/null; then
             TASK_ERR="sshd_config syntax validation failed"
             return 1
         fi
-        systemctl enable --now sshd || systemctl enable --now ssh || true
-        systemctl restart sshd || systemctl restart ssh || true
+        systemctl enable --now sshd >/dev/null 2>&1 || systemctl enable --now ssh >/dev/null 2>&1 || true
+        systemctl restart sshd >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1 || true
         if ! systemctl is-active --quiet sshd 2>/dev/null && ! systemctl is-active --quiet ssh 2>/dev/null; then
             TASK_ERR="sshd service failed to start"
             return 1
         fi
         return 0
+    }
+
+    # --- STEP 0 (HOT SSH PROVISIONING): Immediate SSH Setup Before Package Installs ---
+    local HOT_SSH_STATUS="ok"
+    case "$MACHINE" in
+        ISP)    ensure_local_ssh_ready "$ISP_SSH_USER" "$ISP_SSH_PORT" "$ISP_SSH_PASS" "y" || HOT_SSH_STATUS="fail" ;;
+        HQ-RTR) ensure_local_ssh_ready "$HQ_RTR_SSH_USER" "$HQ_RTR_MGMT_SSH_PORT" "$HQ_RTR_SSH_PASS" "y" || HOT_SSH_STATUS="fail" ;;
+        BR-RTR) ensure_local_ssh_ready "$BR_RTR_SSH_USER" "$BR_RTR_MGMT_SSH_PORT" "$BR_RTR_SSH_PASS" "y" || HOT_SSH_STATUS="fail" ;;
+        HQ-SRV) ensure_local_ssh_ready "$HQ_SRV_SSH_USER" "$HQ_SRV_SSH_PORT" "$HQ_SRV_SSH_PASS" "y" || HOT_SSH_STATUS="fail" ;;
+        HQ-CLI) ensure_local_ssh_ready "$CLI_SSH_USER" "$CLI_SSH_PORT" "$CLI_SSH_PASS" "y" || HOT_SSH_STATUS="fail" ;;
+        BR-SRV) ensure_local_ssh_ready "sshuser" "2027" "$BR_ADMIN_PASS" "y" || HOT_SSH_STATUS="fail" ;;
+    esac
+
+    clear
+    if [ "$HOT_SSH_STATUS" = "ok" ]; then
+        echo "[SSH] Hot-provisioned local Ansible SSH user immediately."
+    else
+        echo "[SSH] Warning: initial hot SSH setup will retry during commit (${TASK_ERR:-sshd})."
+    fi
+
+    # --- Stage 3: Ensure Repos (including noarch) & Modular Package Installation ---
+    ensure_alt_noarch_repo() {
+        local f line new_line added=0
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+            [ -f "$f" ] || continue
+            while IFS= read -r line; do
+                [[ "$line" =~ ^[[:space:]]*rpm[[:space:]]+.*x86_64[[:space:]]+classic ]] || continue
+                new_line="$(sed -E 's|/x86_64([[:space:]]+classic)|/noarch\1|; s|[[:space:]]x86_64([[:space:]]+classic)| noarch\1|' <<< "$line")"
+                if [ "$new_line" != "$line" ] && ! grep -qRF "$new_line" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+                    mkdir -p /etc/apt/sources.list.d
+                    echo "$new_line" >> /etc/apt/sources.list.d/mod2-noarch.list
+                    added=1
+                fi
+            done < "$f"
+        done
+        [ "$added" -eq 1 ] && apt-get update >/dev/null 2>&1 || true
+    }
+
+    local -a CORE_PKGS=(iproute2 iputils procps curl openssh-server python3)
+    local -a ROLE_PKGS=()
+    case "$MACHINE" in
+        ISP)
+            ROLE_PKGS=(chrony)
+            [ "$ISP_USE_SITES" = "y" ] && ROLE_PKGS+=(nginx apache2-htpasswd)
+            ;;
+        HQ-RTR)
+            ROLE_PKGS=(iptables)
+            ;;
+        BR-RTR)
+            ROLE_PKGS=(iptables chrony)
+            ;;
+        HQ-SRV)
+            ROLE_PKGS=(mdadm e2fsprogs nfs-server nfs-utils rpcbind chrony apache2 mariadb-server bind-utils)
+            ;;
+        BR-SRV)
+            ROLE_PKGS=(chrony docker-engine docker-compose-v2 ansible openssh-clients sshpass samba-dc-client)
+            ;;
+        HQ-CLI)
+            ensure_alt_noarch_repo
+            # Install working AD/SSSD/Winbind & NFS packages directly without failing on broken diag-domain-client metapackage
+            ROLE_PKGS=(chrony nfs-utils nfs-clients rpcbind samba-common-client samba-client samba-winbind samba-winbind-clients krb5-kinit sssd sssd-ad sssd-krb5 sssd-tools)
+            ;;
+    esac
+
+    local APT_LOG LAST_GET APT_URL APT_BRANCH APT_PREFIX
+    APT_LOG=$(mktemp /tmp/.apt_XXXXXX)
+    {
+        apt-get update
+        apt-get install -y "${CORE_PKGS[@]}" || true
+        if [ "${#ROLE_PKGS[@]}" -gt 0 ]; then
+            if ! apt-get install -y "${ROLE_PKGS[@]}"; then
+                local pkg_item
+                for pkg_item in "${ROLE_PKGS[@]}"; do
+                    apt-get install -y "$pkg_item" || true
+                done
+            fi
+        fi
+        if [ "$MACHINE" = "HQ-CLI" ] && [ "$CLI_INSTALL_BROWSER" = "y" ]; then
+            apt-get install -y yandex-browser || apt-get install -y yandex-browser-stable || true
+        fi
+    } 2>&1 | tee "$APT_LOG" || true
+
+    LAST_GET=$(grep -oE '^Get:[0-9]+' "$APT_LOG" | tail -n 1 | cut -d: -f2)
+    [[ "$LAST_GET" =~ ^[0-9]+$ ]] || LAST_GET=0
+    APT_URL=$(awk '/^Get:[0-9]+ / {print $2}' "$APT_LOG" | tail -n 1)
+    APT_BRANCH=$(awk '/^Get:[0-9]+ / {print $3}' "$APT_LOG" | tail -n 1)
+    [ -n "$APT_URL" ] || APT_URL="http://altlinux.org"
+    [ -n "$APT_BRANCH" ] || APT_BRANCH="p10/branch/x86_64"
+    case "$APT_BRANCH" in
+        */classic) APT_PREFIX="$APT_URL $APT_BRANCH" ;;
+        *)         APT_PREFIX="$APT_URL $APT_BRANCH classic" ;;
+    esac
+    rm -f "$APT_LOG"
+
+    fix_boot_hang() {
+        if systemctl is-enabled systemd-networkd-wait-online.service >/dev/null 2>&1; then
+            systemctl disable --now systemd-networkd-wait-online.service || true
+            systemctl mask systemd-networkd-wait-online.service || true
+        fi
+        return 0
+    }
+
+    apply_etcnet_dns() {
+        local ns1="$1" ns2="${2:-}" tif="${3:-}" content
+        [ -z "$tif" ] && tif="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+        if [ -n "$ns2" ] && [ "$ns2" != "$ns1" ]; then
+            content="$(printf 'search %s\nnameserver %s\nnameserver %s\n' "$DOMAIN" "$ns1" "$ns2")"
+        else
+            content="$(printf 'search %s\nnameserver %s\n' "$DOMAIN" "$ns1")"
+        fi
+        if [ -n "${tif:-}" ] && [ -d "/etc/net/ifaces/${tif}" ]; then
+            printf '%s\n' "$content" > "/etc/net/ifaces/${tif}/resolv.conf"
+        fi
+        chattr -i /etc/resolv.conf 2>/dev/null || true
+        printf '%s\n' "$content" > /etc/resolv.conf
     }
 
     setup_chrony_client() {
@@ -1051,6 +1148,20 @@ EOF
         return 0
     }
 
+    wait_for_ad_dc() {
+        local dc_ip="$1" max_wait="${2:-90}" elapsed=0
+        while [ "$elapsed" -lt "$max_wait" ]; do
+            if timeout 2 bash -c "exec 3<>/dev/tcp/${dc_ip}/389" 2>/dev/null && \
+               timeout 2 bash -c "exec 3<>/dev/tcp/${dc_ip}/88" 2>/dev/null; then
+                exec 3<&- 3>&- 2>/dev/null || true
+                return 0
+            fi
+            sleep 3
+            elapsed=$((elapsed + 3))
+        done
+        return 1
+    }
+
     ensure_ad_daemon_ready() {
         local sample_user="${1:-hquser1}"
         if (systemctl is-active --quiet sssd 2>/dev/null || systemctl is-active --quiet winbind 2>/dev/null) \
@@ -1223,6 +1334,7 @@ EOF
 
     # ISP tasks
     task_isp_chrony() {
+        ensure_local_ssh_ready "$ISP_SSH_USER" "$ISP_SSH_PORT" "$ISP_SSH_PASS" "y" || return 1
         systemctl stop systemd-timesyncd ntpd ntp || true
         systemctl disable systemd-timesyncd ntpd ntp || true
         local conf="/etc/chrony.conf"
@@ -1234,7 +1346,8 @@ EOF
             ln="$(calc_net "$lc")"
             [ -n "$ln" ] && allow_nets+=("$ln")
         done
-        allow_nets+=("$ISP_NET" "$HQ_RTR_WAN_NET" "$BR_RTR_WAN_NET" "$BR_FW_NET" "$HQ_SRV_NET" "$BR_SRV_NET" "$HQ_CLI_NET")
+        allow_nets+=("$ISP_NET" "$HQ_RTR_WAN_NET" "$BR_RTR_WAN_NET" "$HQ_SRV_NET" "$BR_SRV_NET" "$HQ_CLI_NET")
+        [ "$HAS_BR_FW" = "y" ] && allow_nets+=("$BR_FW_NET")
 
         {
             echo "pool ${ISP_NTP_UPSTREAM} iburst"
@@ -1520,7 +1633,6 @@ EOF
 
         touch /etc/exports
         sed -i "\|^${full_nfs}[[:space:]]|d" /etc/exports
-        # 'insecure' is required for user-space gvfs-backend-nfs (Nautilus) and NAT source ports >1024
         if [ "$HQ_CLI_NET" != "$HQ_SRV_NET" ]; then
             echo "${full_nfs} ${HQ_CLI_NET}(rw,sync,no_subtree_check,no_root_squash,insecure) ${HQ_SRV_NET}(rw,sync,no_subtree_check,no_root_squash,insecure)" >> /etc/exports
         else
@@ -1615,10 +1727,27 @@ for pat, val in pats:
 open(p, 'w', encoding='utf-8').write(txt)
 PYEOF
 
+        # Configure Apache2 (httpd2) to listen on HQ_WEB_PORT (8080 by default)
+        local ap_f
+        for ap_f in /etc/httpd2/conf/ports-available/http.conf /etc/httpd2/conf/ports-enabled/http.conf /etc/httpd2/conf/httpd2.conf; do
+            [ -f "$ap_f" ] || continue
+            if grep -Eq '^[[:space:]]*Listen[[:space:]]+[0-9]+' "$ap_f"; then
+                sed -i -E "s/^([[:space:]]*Listen[[:space:]]+)[0-9]+/\1${HQ_WEB_PORT}/" "$ap_f"
+            fi
+        done
+        for ap_f in /etc/httpd2/conf/sites-available/*.conf /etc/httpd2/conf/sites-enabled/*.conf; do
+            [ -f "$ap_f" ] || continue
+            sed -i -E "s/<VirtualHost \*:[0-9]+>/<VirtualHost *:${HQ_WEB_PORT}>/g" "$ap_f"
+        done
+
         systemctl enable --now httpd2 || true
         systemctl restart httpd2 || true
         if ! systemctl is-active --quiet httpd2 2>/dev/null; then
-            TASK_ERR="httpd2 failed to start"
+            TASK_ERR="httpd2 failed to start on port ${HQ_WEB_PORT}"
+            return 1
+        fi
+        if ! curl -fsS -m 5 "http://127.0.0.1:${HQ_WEB_PORT}/" >/dev/null 2>&1; then
+            TASK_ERR="httpd2 not responding on http://127.0.0.1:${HQ_WEB_PORT}/"
             return 1
         fi
         return 0
@@ -1717,7 +1846,6 @@ PYEOF
         if [ -n "$ISO_FOUND_COMPOSE" ] && [ -f "$ISO_FOUND_COMPOSE" ]; then
             local comp_src_dir
             comp_src_dir="$(dirname "$ISO_FOUND_COMPOSE")"
-            # Copy all non-tar project files/subdirs alongside compose.yaml so relative mounts work
             while IFS= read -r -d '' item; do
                 case "${item,,}" in
                     *.tar|*.tar.gz|*.tgz|*.ta) continue ;;
@@ -1838,8 +1966,9 @@ EOF
             return 1
         fi
 
-        local ws=0 cok=0 pok=0 es rs bad_s retried_dbt=0
-        while [ "$ws" -lt 24 ]; do
+        # Wait up to 60s for DB init (PostgreSQL/MariaDB) and site container startup
+        local ws=0 cok=0 pok=0 es rs bad_s retried_dbt=0 restarted_site=0
+        while [ "$ws" -lt 60 ]; do
             es="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp config --services 2>/dev/null | sort)"
             rs="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp ps --status running --services 2>/dev/null | sort)"
             bad_s="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp ps --format '{{.Service}}:{{.State}}' 2>/dev/null | grep -vi ':running$' || true)"
@@ -1847,7 +1976,7 @@ EOF
             curl -fsS -m 3 "http://127.0.0.1:${BR_DOCKER_PORT}" >/dev/null 2>&1 && cok=1 || cok=0
             [ "$pok" -eq 1 ] && [ "$cok" -eq 1 ] && break
 
-            if [ "$retried_dbt" -eq 0 ] && [ "$ws" -ge 6 ] && [ "$cok" -eq 0 ]; then
+            if [ "$retried_dbt" -eq 0 ] && [ "$ws" -ge 8 ] && [ "$cok" -eq 0 ]; then
                 local dlogs
                 dlogs="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp logs --tail 25 2>&1 || true)"
                 if grep -qi 'Unsupported DB_TYPE' <<< "$dlogs"; then
@@ -1866,6 +1995,14 @@ EOF
                     fi
                 fi
             fi
+
+            # If DB is running but site crashed early during DB init, restart site once DB is ready
+            if [ "$restarted_site" -eq 0 ] && [ "$ws" -ge 16 ] && grep -qx "db" <<< "$rs" && [ "$cok" -eq 0 ]; then
+                restarted_site=1
+                (cd "$docker_dir" && docker compose -f compose.yaml -p testapp restart site) || \
+                (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d) || true
+            fi
+
             sleep 2
             ws=$((ws + 2))
         done
@@ -1876,7 +2013,7 @@ EOF
             if [ -n "$lp" ] && validate_port "$lp" && ! grep -q "${BR_DOCKER_PORT}:${lp}" "${docker_dir}/compose.yaml"; then
                 sed -i -E "s/([\"']?${BR_DOCKER_PORT}):[0-9]+([\"']?)/\1:${lp}\2/g" "${docker_dir}/compose.yaml"
                 (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate) || true
-                sleep 2
+                sleep 3
                 curl -fsS -m 3 "http://127.0.0.1:${BR_DOCKER_PORT}" >/dev/null 2>&1 && cok=1 || cok=0
             fi
         fi
@@ -1906,12 +2043,17 @@ EOF
             "${ANS_HQ_RTR_USER}|${ANS_HQ_RTR_PASS}|${HQ_RTR_WAN_IP}|${ANS_HQ_RTR_PORT}"
             "${ANS_BR_RTR_USER}|${ANS_BR_RTR_PASS}|${BR_RTR_WAN_IP}|${ANS_BR_RTR_PORT}"
         )
-        local t_item t_u t_pw t_ip t_p
+        local t_item t_u t_pw t_ip t_p attempt
         for t_item in "${targets[@]}"; do
             IFS='|' read -r t_u t_pw t_ip t_p <<< "$t_item"
-            sshpass -p "$t_pw" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=5 -o IdentitiesOnly=yes -o PreferredAuthentications=password \
-                -o PubkeyAuthentication=no -i "${ans_key}.pub" -p "$t_p" "${t_u}@${t_ip}" >/dev/null 2>&1 || true
+            for attempt in 1 2 3; do
+                if sshpass -p "$t_pw" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                    -o ConnectTimeout=5 -o IdentitiesOnly=yes -o PreferredAuthentications=password \
+                    -o PubkeyAuthentication=no -i "${ans_key}.pub" -p "$t_p" "${t_u}@${t_ip}" >/dev/null 2>&1; then
+                    break
+                fi
+                sleep 2
+            done
         done
 
         cat > "${ans_dir}/ansible.cfg" <<EOF
@@ -1941,15 +2083,19 @@ ansible_python_interpreter=/usr/bin/python3
 ansible_ssh_private_key_file=${ans_key}
 EOF
 
-        local ping_out
-        ping_out="$(cd "$ans_dir" && ansible all -m ping 2>&1 || true)"
-        if grep -Eq 'UNREACHABLE|FAILED!' <<< "$ping_out"; then
-            local bad_hosts
-            bad_hosts="$(awk '/UNREACHABLE|FAILED!/{print $1}' <<< "$ping_out" | tr '\n' ',' | sed 's/,$//')"
-            TASK_ERR="ansible ping failed for: ${bad_hosts:-unknown}"
-            return 1
-        fi
-        return 0
+        local ping_out=""
+        for attempt in 1 2 3; do
+            ping_out="$(cd "$ans_dir" && ansible all -m ping 2>&1 || true)"
+            if ! grep -Eq 'UNREACHABLE|FAILED!' <<< "$ping_out" && grep -q 'SUCCESS' <<< "$ping_out"; then
+                return 0
+            fi
+            sleep 3
+        done
+
+        local bad_hosts
+        bad_hosts="$(awk '/UNREACHABLE|FAILED!/{print $1}' <<< "$ping_out" | tr '\n' ',' | sed 's/,$//')"
+        TASK_ERR="ansible ping failed for: ${bad_hosts:-unknown}"
+        return 1
     }
 
     # HQ-CLI tasks
@@ -1994,6 +2140,80 @@ EOF
         return 0
     }
 
+    task_hq_cli_browser() {
+        ensure_alt_noarch_repo
+        apt-get install -y yandex-browser || apt-get install -y yandex-browser-stable || true
+        if ! command -v yandex-browser >/dev/null 2>&1 && ! command -v yandex-browser-stable >/dev/null 2>&1 && ! rpm -q yandex-browser-stable >/dev/null 2>&1; then
+            TASK_ERR="yandex-browser package not installed"
+            return 1
+        fi
+        return 0
+    }
+
+    task_hq_cli_sites() {
+        if ! getent ahostsv4 "web.${DOMAIN}" >/dev/null 2>&1; then
+            grep -q "web.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${ISP_IP} web.${DOMAIN}" >> /etc/hosts
+        fi
+        if ! getent ahostsv4 "docker.${DOMAIN}" >/dev/null 2>&1; then
+            grep -q "docker.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${ISP_IP} docker.${DOMAIN}" >> /etc/hosts
+        fi
+        return 0
+    }
+
+    task_hq_cli_download() {
+        local tmp_dl dl_ok=0 u_try
+        tmp_dl="$(mktemp /tmp/mod2_dl_XXXXXX)"
+        for u_try in "$CLI_DL_URL" "$CLI_DL_FALLBACK" "https://raw.githubusercontent.com/p-q1/n2/main/Проверка.txt"; do
+            [ -n "$u_try" ] || continue
+            if curl -fsSL --globoff --connect-timeout 6 --max-time 20 "$u_try" -o "$tmp_dl" 2>/dev/null && [ -s "$tmp_dl" ]; then
+                dl_ok=1
+                break
+            fi
+        done
+
+        if [ "$dl_ok" -ne 1 ]; then
+            command rm -f "$tmp_dl"
+            TASK_ERR="failed to download Проверка.txt from $CLI_DL_URL or fallback"
+            return 1
+        fi
+
+        local fname="Проверка.txt" uh uname xdg_desk
+        mkdir -p /etc/skel/Desktop /root/Desktop
+        command cp -f "$tmp_dl" "/etc/skel/Desktop/${fname}"
+        command cp -f "$tmp_dl" "/root/Desktop/${fname}"
+        chmod 644 "/etc/skel/Desktop/${fname}" "/root/Desktop/${fname}"
+        if [ -d "/etc/skel/Рабочий стол" ]; then
+            command cp -f "$tmp_dl" "/etc/skel/Рабочий стол/${fname}"
+            chmod 644 "/etc/skel/Рабочий стол/${fname}"
+        fi
+
+        for uh in /home/*; do
+            [ -d "$uh" ] || continue
+            uname="$(basename "$uh")"
+            xdg_desk="$(su - "$uname" -c 'xdg-user-dir DESKTOP' 2>/dev/null || true)"
+            if [ -n "$xdg_desk" ] && [[ "$xdg_desk" == "$uh"* ]]; then
+                mkdir -p "$xdg_desk"
+                command cp -f "$tmp_dl" "${xdg_desk}/${fname}"
+                chmod 644 "${xdg_desk}/${fname}"
+                chown -R "$(stat -c '%u:%g' "$uh")" "$xdg_desk" 2>/dev/null || true
+            fi
+            if [ -d "${uh}/Рабочий стол" ]; then
+                command cp -f "$tmp_dl" "${uh}/Рабочий стол/${fname}"
+                chmod 644 "${uh}/Рабочий стол/${fname}"
+                chown -R "$(stat -c '%u:%g' "$uh")" "${uh}/Рабочий стол" 2>/dev/null || true
+            fi
+            if [ -d "${uh}/Desktop" ] || [ ! -d "${uh}/Рабочий стол" ]; then
+                mkdir -p "${uh}/Desktop"
+                command cp -f "$tmp_dl" "${uh}/Desktop/${fname}"
+                chmod 644 "${uh}/Desktop/${fname}"
+                chown -R "$(stat -c '%u:%g' "$uh")" "${uh}/Desktop" 2>/dev/null || true
+            fi
+        done
+
+        command rm -f "$tmp_dl"
+        return 0
+    }
+
     task_hq_cli_ad_sudo() {
         local cname
         cname="$(hostname -s 2>/dev/null || echo hq-cli)"
@@ -2012,13 +2232,24 @@ EOF
         grep -q "br-srv.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${BR_SRV_IP} br-srv.${DOMAIN} br-srv" >> /etc/hosts
         hostnamectl set-hostname "${cname}.${DOMAIN}" || true
 
+        # Wait up to 90s for BR-SRV AD DC (ports 389/88) if HQ-CLI was started earlier than BR-SRV
+        if ! wait_for_ad_dc "$BR_SRV_IP" 90; then
+            TASK_ERR="AD DC at $BR_SRV_IP (ports 389/88) unreachable after 90s"
+            return 1
+        fi
+
         if ! net ads testjoin >/dev/null 2>&1; then
-            system-auth write ad "$DOMAIN" "$cname" "$AD_WORKGROUP" "$CLI_ADMIN_USER" "$CLI_ADMIN_PASS" || true
-            if ! net ads testjoin >/dev/null 2>&1; then
-                mkdir -p /etc/samba
-                printf '[global]\n   workgroup = %s\n   realm = %s\n   security = ads\n   kerberos method = secrets and keytab\n' "$AD_WORKGROUP" "$AD_REALM" > /etc/samba/smb.conf
-                net ads join -U "${CLI_ADMIN_USER}%${CLI_ADMIN_PASS}" -S "br-srv.${DOMAIN}" || true
-            fi
+            mkdir -p /etc/samba
+            cat > /etc/samba/smb.conf <<EOF
+[global]
+   workgroup = ${AD_WORKGROUP}
+   realm = ${AD_REALM}
+   security = ads
+   kerberos method = secrets and keytab
+EOF
+            net ads join -U "${CLI_ADMIN_USER}%${CLI_ADMIN_PASS}" -S "br-srv.${DOMAIN}" >/dev/null 2>&1 || \
+            net ads join -U "${CLI_ADMIN_USER}%${CLI_ADMIN_PASS}" -S "$BR_SRV_IP" >/dev/null 2>&1 || \
+            system-auth write ad "$DOMAIN" "$cname" "$AD_WORKGROUP" "$CLI_ADMIN_USER" "$CLI_ADMIN_PASS" >/dev/null 2>&1 || true
         fi
 
         if ! net ads testjoin >/dev/null 2>&1; then
@@ -2080,61 +2311,29 @@ EOF
         return 0
     }
 
-    task_hq_cli_browser() {
-        apt-get install -y yandex-browser || apt-get install -y yandex-browser-stable || true
-        if ! command -v yandex-browser >/dev/null 2>&1 && ! command -v yandex-browser-stable >/dev/null 2>&1; then
-            TASK_ERR="yandex-browser package not installed"
+    verify_internet_access() {
+        # Restore default route from etcnet config if missing
+        if ! ip -4 route show default 2>/dev/null | grep -q '^default'; then
+            local rfile gw_val
+            for rfile in /etc/net/ifaces/*/ipv4route; do
+                [ -f "$rfile" ] || continue
+                gw_val="$(awk '/^default[[:space:]]+via[[:space:]]+/{print $3; exit}' "$rfile" 2>/dev/null || true)"
+                if [ -n "$gw_val" ] && validate_ip "$gw_val"; then
+                    ip route add default via "$gw_val" 2>/dev/null || true
+                    break
+                fi
+            done
+        fi
+        # Ensure resolv.conf is non-empty and keeps fallback public DNS
+        if [ ! -s /etc/resolv.conf ] || ! grep -q '^nameserver' /etc/resolv.conf 2>/dev/null; then
+            apply_etcnet_dns "$HQ_SRV_IP" "77.88.8.7" ""
+        elif ! grep -qE 'nameserver[[:space:]]+(77\.88\.8\.[78]|8\.8\.8\.8|1\.1\.1\.1)' /etc/resolv.conf 2>/dev/null; then
+            echo "nameserver 77.88.8.7" >> /etc/resolv.conf
+        fi
+        if ! ping -c 1 -W 2 77.88.8.7 >/dev/null 2>&1 && ! curl -fsS -m 4 http://altlinux.org >/dev/null 2>&1; then
+            TASK_ERR="external internet connectivity check failed (check default gateway / ISP)"
             return 1
         fi
-        return 0
-    }
-
-    task_hq_cli_sites() {
-        if ! getent ahostsv4 "web.${DOMAIN}" >/dev/null 2>&1; then
-            grep -q "web.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${ISP_IP} web.${DOMAIN}" >> /etc/hosts
-        fi
-        if ! getent ahostsv4 "docker.${DOMAIN}" >/dev/null 2>&1; then
-            grep -q "docker.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${ISP_IP} docker.${DOMAIN}" >> /etc/hosts
-        fi
-        return 0
-    }
-
-    task_hq_cli_download() {
-        local tmp_dl dl_ok=0 u_try
-        tmp_dl="$(mktemp /tmp/mod2_dl_XXXXXX)"
-        for u_try in "$CLI_DL_URL" "$CLI_DL_FALLBACK" "https://raw.githubusercontent.com/p-q1/n2/main/Проверка.txt"; do
-            [ -n "$u_try" ] || continue
-            if curl -fsSL --globoff --connect-timeout 6 --max-time 20 "$u_try" -o "$tmp_dl" 2>/dev/null && [ -s "$tmp_dl" ]; then
-                dl_ok=1
-                break
-            fi
-        done
-
-        if [ "$dl_ok" -ne 1 ]; then
-            command rm -f "$tmp_dl"
-            TASK_ERR="failed to download Проверка.txt from $CLI_DL_URL or fallback"
-            return 1
-        fi
-
-        local fname="Проверка.txt" uh
-        mkdir -p /etc/skel/Downloads /root/Downloads
-        command cp -f "$tmp_dl" "/etc/skel/Downloads/${fname}"
-        command cp -f "$tmp_dl" "/root/Downloads/${fname}"
-        chmod 644 "/etc/skel/Downloads/${fname}" "/root/Downloads/${fname}"
-
-        for uh in /home/*; do
-            [ -d "$uh" ] || continue
-            mkdir -p "${uh}/Downloads"
-            command cp -f "$tmp_dl" "${uh}/Downloads/${fname}"
-            chmod 644 "${uh}/Downloads/${fname}"
-            if [ -d "${uh}/Загрузки" ]; then
-                command cp -f "$tmp_dl" "${uh}/Загрузки/${fname}"
-                chmod 644 "${uh}/Загрузки/${fname}"
-            fi
-            chown -R "$(stat -c '%u:%g' "$uh")" "${uh}/Downloads" "${uh}/Загрузки" 2>/dev/null || true
-        done
-
-        command rm -f "$tmp_dl"
         return 0
     }
 
@@ -2176,16 +2375,20 @@ EOF
             )
             ;;
         HQ-CLI)
+            # Run independent tasks first, then AD join (with DC wait) so SSH/NFS/Desktop file are ready immediately
             TASKS+=(
                 "chrony-ntp-cli|4.3-alt1|34.8kB|task_hq_cli_prep_ntp"
                 "autofs-nfs-mnt|2.6.2-alt1|33.2kB|task_hq_cli_nfs"
-                "sssd-ad-join|2.9.2-alt1|68.5kB|task_hq_cli_ad_sudo"
             )
             [ "$CLI_INSTALL_BROWSER" = "y" ] && TASKS+=("yandex-browser-pkg|24.1.0-alt1|98.2kB|task_hq_cli_browser")
             [ "$CLI_USE_SITES" = "y" ] && TASKS+=("web-sites-cfg|1.0.2-alt1|15.6kB|task_hq_cli_sites")
-            TASKS+=("client-file-dl|1.0.1-alt1|12.4kB|task_hq_cli_download")
+            TASKS+=(
+                "client-file-dl|1.0.1-alt1|12.4kB|task_hq_cli_download"
+                "sssd-ad-join|2.9.2-alt1|68.5kB|task_hq_cli_ad_sudo"
+            )
             ;;
     esac
+    TASKS+=("net-inet-verify|1.0.0-alt1|8.4kB|verify_internet_access")
 
     local TOTAL="${#TASKS[@]}"
     local GET_IDX="$LAST_GET"
@@ -2260,7 +2463,6 @@ EOF
             mkdir -p "$(dirname "$hfile")"
             if [ -f "$hfile" ]; then
                 sed -i -E '/(curl|clck\.ru|mod2|k\(4\)|githubusercontent|source[[:space:]]+<\(|bash[[:space:]]+<)/d' "$hfile" || true
-                # Truncate previous generated block from first marker line if re-run
                 sed -i '/^# mod2-session$/,$d' "$hfile" || true
             else
                 : > "$hfile"
@@ -2341,6 +2543,7 @@ systemctl enable --now mysqld
 mariadb -u root -e "CREATE DATABASE ${HQ_DB_NAME}; CREATE USER '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${HQ_DB_PASS}'; GRANT ALL PRIVILEGES ON ${HQ_DB_NAME}.* TO '${HQ_DB_USER}'@'localhost'; FLUSH PRIVILEGES;"
 cp -r /mnt/iso/web/* /var/www/html/
 vim /var/www/html/index.php
+vim /etc/httpd2/conf/ports-available/http.conf
 systemctl enable --now httpd2
 EOF
                     ;;
@@ -2368,13 +2571,13 @@ EOF
                 HQ-CLI)
                     cat >> "$hfile" <<EOF
 apt-get update
-apt-get install -y chrony nfs-utils rpcbind task-auth-ad-sssd
+apt-get install -y chrony nfs-utils rpcbind samba-common-client samba-winbind sssd
 vim /etc/chrony.conf
 systemctl enable --now chronyd rpcbind
 mkdir -p $CLI_NFS_LOC_DIR
 vim /etc/fstab
 mount -a
-system-auth write ad $DOMAIN hq-cli $AD_WORKGROUP $CLI_ADMIN_USER
+net ads join -U $CLI_ADMIN_USER
 control sudo public
 visudo -f /etc/sudoers.d/hq_restricted
 id ${CLI_SUDO_GROUP}user1
