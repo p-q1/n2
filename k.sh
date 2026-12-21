@@ -274,6 +274,27 @@ mod2_main() {
         done
     }
 
+    ask_raid_disks() {
+        local d="$1" v=""
+        while true; do
+            v="$(ask "disks (at least 2, e.g. sdb,sdc)" "$d")"
+            local -a raw_arr=() valid_arr=()
+            local item
+            IFS=',' read -ra raw_arr <<< "$v"
+            for item in "${raw_arr[@]+"${raw_arr[@]}"}"; do
+                item="${item//[[:space:]]/}"
+                [ -z "$item" ] && continue
+                [[ "$item" != /dev/* ]] && item="/dev/${item}"
+                [ -b "$item" ] && valid_arr+=("$item")
+            done
+            if [ "${#valid_arr[@]}" -ge 2 ]; then
+                echo "$v"
+                return 0
+            fi
+            echo "Need at least 2 valid block devices (found ${#valid_arr[@]} in '$v')." >&2
+        done
+    }
+
     detect_free_disks() {
         local excluded=" " mnt src base_disk md_dev slave disk
         for mnt in / /boot /boot/efi; do
@@ -283,9 +304,19 @@ mod2_main() {
                 [ -n "$base_disk" ] && excluded+="${base_disk} "
             done < <(lsblk -s -no NAME,TYPE "$src" 2>/dev/null | awk '$2=="disk"{print $1}')
         done
+
+        local -a md0_slaves=()
+        for slave in /sys/block/md0/slaves/*; do
+            [ -e "$slave" ] || continue
+            while read -r base_disk; do
+                [ -n "$base_disk" ] && [[ "$excluded" != *" ${base_disk} "* ]] && md0_slaves+=("$base_disk")
+            done < <(lsblk -s -no NAME,TYPE "/dev/$(basename "$slave")" 2>/dev/null | awk '$2=="disk"{print $1}')
+        done
+
         if command -v mdadm >/dev/null 2>&1; then
             while read -r md_dev; do
                 [ -n "$md_dev" ] || continue
+                [ "$md_dev" = "/dev/md0" ] && continue
                 while read -r base_disk; do
                     [ -n "$base_disk" ] && excluded+="${base_disk} "
                 done < <(lsblk -s -no NAME,TYPE "$md_dev" 2>/dev/null | awk '$2=="disk"{print $1}')
@@ -293,22 +324,37 @@ mod2_main() {
         fi
         for slave in /sys/block/md*/slaves/*; do
             [ -e "$slave" ] || continue
+            [[ "$slave" == /sys/block/md0/slaves/* ]] && continue
             while read -r base_disk; do
                 [ -n "$base_disk" ] && excluded+="${base_disk} "
             done < <(lsblk -s -no NAME,TYPE "/dev/$(basename "$slave")" 2>/dev/null | awk '$2=="disk"{print $1}')
         done
+
+        local -a free_list=()
         while read -r disk; do
             [ -n "$disk" ] || continue
             [[ "$excluded" == *" ${disk} "* ]] && continue
             grep -q "/dev/${disk}" /proc/swaps 2>/dev/null && continue
             local busy=0 lt lf lm
             while read -r _ lt lf lm; do
-                case "$lt" in crypt|lvm|raid*|linear|multipath) busy=1; break ;; esac
-                case "$lf" in swap|crypto_LUKS|LVM2_member|linux_raid_member) busy=1; break ;; esac
-                [ -n "${lm:-}" ] && { busy=1; break; }
+                case "$lt" in crypt|lvm|linear|multipath) busy=1; break ;; esac
+                case "$lf" in swap|crypto_LUKS|LVM2_member) busy=1; break ;; esac
+                if [ "$lt" = "raid0" ] || [ "$lt" = "raid1" ] || [ "$lt" = "raid5" ] || [ "$lt" = "raid6" ] || [ "$lt" = "raid10" ]; then
+                    [ -n "${lm:-}" ] && [ "$lm" != "/raid" ] && { busy=1; break; }
+                elif [ -n "${lm:-}" ]; then
+                    busy=1; break
+                fi
             done < <(lsblk -nr -o NAME,TYPE,FSTYPE,MOUNTPOINTS "/dev/${disk}" 2>/dev/null)
-            [ "$busy" -eq 0 ] && echo "$disk"
+            [ "$busy" -eq 0 ] && free_list+=("$disk")
         done < <(lsblk -dn -o NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}')
+
+        if [ "${#free_list[@]}" -ge 2 ]; then
+            printf '%s\n' "${free_list[@]}"
+        elif [ "${#md0_slaves[@]}" -ge 2 ]; then
+            printf '%s\n' "${md0_slaves[@]}"
+        else
+            printf '%s\n' "${free_list[@]+"${free_list[@]}"}"
+        fi
     }
 
     detect_iso_device() {
@@ -606,8 +652,6 @@ mod2_main() {
     local DEF_DISKS="sdb,sdc"
     if [ "${#FREE_DISKS_ARR[@]}" -ge 2 ]; then
         DEF_DISKS="${FREE_DISKS_ARR[0]},${FREE_DISKS_ARR[1]}"
-    elif [ "${#FREE_DISKS_ARR[@]}" -eq 1 ]; then
-        DEF_DISKS="${FREE_DISKS_ARR[0]}"
     fi
 
     local HQ_RAID_LEVEL="0" HQ_RAID_DISKS="$DEF_DISKS" HQ_RAID_FOLDER="/raid" HQ_NFS_FOLDER="nfs"
@@ -685,7 +729,7 @@ mod2_main() {
             ;;
         HQ-SRV)
             HQ_RAID_LEVEL=$(ask_raid_level "0")
-            HQ_RAID_DISKS=$(ask "disks (e.g. sdb,sdc)" "$DEF_DISKS")
+            HQ_RAID_DISKS=$(ask_raid_disks "$DEF_DISKS")
             HQ_RAID_FOLDER=$(ask "raid folder" "/raid")
             HQ_NFS_FOLDER=$(ask "nfs folder" "nfs")
             HQ_ISO_PATH=$(ask "iso path" "$SCAN_ISO")
@@ -745,10 +789,10 @@ mod2_main() {
             CLI_NFS_SRV_DIR=$(ask "nfs server folder" "/raid/nfs")
             CLI_NFS_LOC_DIR=$(ask "nfs local folder" "/mnt/nfs")
             echo ""
-            echo "[!] WARNING: SSH user will be created immediately on HQ-CLI after confirmation."
+            echo "[!] WARNING: SSH user & local login password (P@ssw0rd) will be set immediately."
             echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             CLI_SSH_USER=$(ask "ansible ssh user (local)" "sshuser")
-            CLI_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
+            CLI_SSH_PASS=$(ask_secret "local & ssh password" "P@ssw0rd")
             CLI_SSH_PORT=$(ask_port "local sshd port" "22")
             CLI_USE_SITES=$(ask_yn "use sites [y/n]" "y")
             CLI_INSTALL_BROWSER=$(ask_yn "install browser [y/n]" "y")
@@ -794,7 +838,7 @@ mod2_main() {
             echo "ANS:  hq-srv=${ANS_HQ_SRV_USER}@${HQ_SRV_IP}:${ANS_HQ_SRV_PORT}, hq-cli=${ANS_HQ_CLI_USER}@${HQ_CLI_IP}:${ANS_HQ_CLI_PORT}, hq-rtr=${ANS_HQ_RTR_USER}@${HQ_RTR_WAN_IP}:${ANS_HQ_RTR_PORT}, br-rtr=${ANS_BR_RTR_USER}@${BR_RTR_WAN_IP}:${ANS_BR_RTR_PORT}"
             ;;
         HQ-CLI)
-            echo "AD:   $DOMAIN (admin=$CLI_ADMIN_USER) | sudo=$CLI_SUDO_GROUP ($CLI_SUDO_CMDS) | SSH: ${CLI_SSH_USER}:${CLI_SSH_PORT}"
+            echo "AD:   $DOMAIN (admin=$CLI_ADMIN_USER) | sudo=$CLI_SUDO_GROUP ($CLI_SUDO_CMDS) | SSH: ${CLI_SSH_USER}:${CLI_SSH_PORT} (local: hq-cli)"
             echo "NFS:  ${HQ_SRV_IP}:${CLI_NFS_SRV_DIR} -> $CLI_NFS_LOC_DIR | NTP: $ISP_IP | sites=$CLI_USE_SITES | browser=$CLI_INSTALL_BROWSER"
             echo "FILE: $CLI_DL_URL -> Desktop/Проверка.txt"
             ;;
@@ -815,6 +859,13 @@ mod2_main() {
     local ISO_FOUND_COMPOSE="" ISO_FOUND_INDEX="" ISO_FOUND_DUMP="" ISO_FOUND_LOGO=""
     local -a MDB_CONN_ARGS=(-u root)
 
+    sync_local_user_password() {
+        local uname="$1" upass="$2"
+        grep -q "^${uname}:" /etc/passwd || return 0
+        usermod -U "$uname" 2>/dev/null || true
+        echo "${uname}:${upass}" | chpasswd 2>/dev/null || true
+    }
+
     ensure_local_ssh_ready() {
         local ssh_user="$1" ssh_port="$2" ssh_pass="${3:-P@ssw0rd}" add_sudo="${4:-y}"
         if ! command -v sshd >/dev/null 2>&1; then
@@ -830,6 +881,10 @@ mod2_main() {
             esac
         fi
         echo "${ssh_user}:${ssh_pass}" | chpasswd || { TASK_ERR="failed to set password for $ssh_user"; return 1; }
+
+        if [ "$MACHINE" = "HQ-CLI" ]; then
+            sync_local_user_password "hq-cli" "$ssh_pass"
+        fi
 
         local u_home
         u_home="$(getent passwd "$ssh_user" | cut -d: -f6)"
@@ -848,6 +903,15 @@ mod2_main() {
 
         local sshd_cfg="/etc/openssh/sshd_config"
         [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
+        local sshd_drop_dir
+        sshd_drop_dir="$(dirname "$sshd_cfg")/sshd_config.d"
+        if [ -d "$sshd_drop_dir" ]; then
+            cat > "${sshd_drop_dir}/00-mod2-ssh.conf" <<EOF
+Port ${ssh_port}
+PubkeyAuthentication yes
+PasswordAuthentication yes
+EOF
+        fi
         if [ -f "$sshd_cfg" ]; then
             grep -Eq '^[[:space:]]*#?[[:space:]]*Port[[:space:]]+' "$sshd_cfg" \
                 && sed -i -E "s/^[[:space:]]*#?[[:space:]]*Port[[:space:]].*/Port ${ssh_port}/" "$sshd_cfg" \
@@ -883,7 +947,7 @@ mod2_main() {
         HQ-RTR) ensure_local_ssh_ready "$HQ_RTR_SSH_USER" "$HQ_RTR_MGMT_SSH_PORT" "$HQ_RTR_SSH_PASS" "y" && HOT_SSH_INFO="${HQ_RTR_SSH_USER}:${HQ_RTR_MGMT_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
         BR-RTR) ensure_local_ssh_ready "$BR_RTR_SSH_USER" "$BR_RTR_MGMT_SSH_PORT" "$BR_RTR_SSH_PASS" "y" && HOT_SSH_INFO="${BR_RTR_SSH_USER}:${BR_RTR_MGMT_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
         HQ-SRV) ensure_local_ssh_ready "$HQ_SRV_SSH_USER" "$HQ_SRV_SSH_PORT" "$HQ_SRV_SSH_PASS" "y" && HOT_SSH_INFO="${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
-        HQ-CLI) ensure_local_ssh_ready "$CLI_SSH_USER" "$CLI_SSH_PORT" "$CLI_SSH_PASS" "y" && HOT_SSH_INFO="${CLI_SSH_USER}:${CLI_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
+        HQ-CLI) ensure_local_ssh_ready "$CLI_SSH_USER" "$CLI_SSH_PORT" "$CLI_SSH_PASS" "y" && HOT_SSH_INFO="${CLI_SSH_USER}:${CLI_SSH_PORT}, local hq-cli" || HOT_SSH_STATUS="fail" ;;
         BR-SRV) ensure_local_ssh_ready "sshuser" "2027" "$BR_ADMIN_PASS" "y" && HOT_SSH_INFO="sshuser:2027" || HOT_SSH_STATUS="fail" ;;
     esac
 
@@ -1908,6 +1972,7 @@ PYEOF
             fi
         done
 
+        local used_fallback=0
         if [ -n "$ISO_FOUND_COMPOSE" ] && [ -f "$ISO_FOUND_COMPOSE" ]; then
             # Primary Real-Exam Path: preserve official compose.yaml & .env, rewrite only host port
             local comp_src_dir item
@@ -1938,12 +2003,14 @@ txt = re.sub(
 open(p, 'w', encoding='utf-8').write(txt)
 PYPORT
         else
-            # Fallback Path (cut-down ISO without compose.yaml): inspect app image for exact DB_TYPE & port
+            # Fallback Path (cut-down ISO without compose.yaml)
+            used_fallback=1
             [ -d "${ISO_MOUNT}/docker" ] && command cp -a "${ISO_MOUNT}/docker/." "$docker_dir/" 2>/dev/null || true
-            local img_s="" img_d="" im
+            local img_s="" img_pg="" img_my="" img_d="" im
             for im in "${limgs[@]+"${limgs[@]}"}"; do
                 case "${im,,}" in
-                    *maria*|*mysql*|*postgres*) [ -z "$img_d" ] && img_d="$im" ;;
+                    *postgres*) [ -z "$img_pg" ] && img_pg="$im" ;;
+                    *maria*|*mysql*) [ -z "$img_my" ] && img_my="$im" ;;
                     *) img_s="$im" ;;
                 esac
             done
@@ -1963,6 +2030,7 @@ import os, re, importlib.util
 roots = [d for d in ("/app", "/src", "/code", "/opt") if os.path.isdir(d)] or ["/"]
 choices = []
 port_found = ""
+mariadb_uses_pg = 0
 for r in roots:
     for dp, dns, fns in os.walk(r):
         if any(x in dp for x in ("/proc", "/sys", "/dev", "/usr", "/lib", "/etc", "/var", "site-packages", "__pycache__")):
@@ -1980,6 +2048,8 @@ for r in roots:
                     v = lit.lower()
                     if v in ("mariadb", "mysql", "postgresql", "postgres", "sqlite", "sqlite3") and v not in choices:
                         choices.append(v)
+            if re.search(r"mariadb[\s\S]{0,260}postgres", txt, re.I):
+                mariadb_uses_pg = 1
             if not port_found and ("8000" in txt or "uvicorn" in txt or "fastapi" in txt):
                 port_found = "8000"
 
@@ -1987,31 +2057,31 @@ mods = [m for m in ("mariadb", "pymysql", "mysql", "aiomysql", "psycopg2", "psyc
 print("CHOICES=" + ",".join(choices))
 print("MODS=" + ",".join(mods))
 print("PORT=" + port_found)
+print("MDB_PG=" + str(mariadb_uses_pg))
 ' 2>/dev/null || true)"
 
-            local found_choices found_mods found_port
+            local found_choices found_mods found_port found_mdb_pg
             found_choices="$(awk -F= '/^CHOICES=/{print $2}' <<< "$inspect_out")"
             found_mods="$(awk -F= '/^MODS=/{print $2}' <<< "$inspect_out")"
             found_port="$(awk -F= '/^PORT=/{print $2}' <<< "$inspect_out")"
+            found_mdb_pg="$(awk -F= '/^MDB_PG=/{print $2}' <<< "$inspect_out")"
             [ "$iprt" = "80" ] && [[ "$found_port" =~ ^[0-9]+$ ]] && iprt="$found_port"
 
-            if [[ "${img_d,,}" == *maria* ]] || [[ "${img_d,,}" == *mysql* ]]; then
-                local ch
-                for ch in ${found_choices//,/ }; do
-                    if [ "$ch" = "mariadb" ] || [ "$ch" = "mysql" ]; then
-                        ddbt="$ch"
-                        break
-                    fi
-                done
-                if [ -z "$ddbt" ]; then
-                    if grep -qw 'mariadb' <<< "$found_mods"; then
-                        ddbt="mariadb"
-                    else
-                        ddbt="mariadb"
-                    fi
+            if [ -n "$img_pg" ]; then
+                img_d="$img_pg"
+            elif [ -n "$img_my" ]; then
+                img_d="$img_my"
+            fi
+
+            local sqlite_choice="" ch
+            for ch in ${found_choices//,/ }; do
+                if [ "$ch" = "sqlite" ] || [ "$ch" = "sqlite3" ]; then
+                    sqlite_choice="$ch"
+                    break
                 fi
-            elif [[ "${img_d,,}" == *postgres* ]]; then
-                local ch
+            done
+
+            if [[ "${img_d,,}" == *postgres* ]]; then
                 for ch in ${found_choices//,/ }; do
                     if [ "$ch" = "postgresql" ] || [ "$ch" = "postgres" ]; then
                         ddbt="$ch"
@@ -2019,8 +2089,24 @@ print("PORT=" + port_found)
                     fi
                 done
                 ddbt="${ddbt:-postgresql}"
+            elif [[ "${img_d,,}" == *maria* ]] || [[ "${img_d,,}" == *mysql* ]]; then
+                if [ "${found_mdb_pg:-0}" = "1" ] && [ -n "$sqlite_choice" ]; then
+                    img_d=""
+                    ddbt="$sqlite_choice"
+                elif ! grep -qwE 'mariadb|pymysql|mysql|aiomysql' <<< "$found_mods" && grep -qwE 'asyncpg|psycopg' <<< "$found_mods" && [ -n "$sqlite_choice" ]; then
+                    img_d=""
+                    ddbt="$sqlite_choice"
+                else
+                    for ch in ${found_choices//,/ }; do
+                        if [ "$ch" = "mariadb" ] || [ "$ch" = "mysql" ]; then
+                            ddbt="$ch"
+                            break
+                        fi
+                    done
+                    ddbt="${ddbt:-mariadb}"
+                fi
             else
-                ddbt="sqlite"
+                ddbt="${sqlite_choice:-sqlite}"
             fi
 
             local dbp="3306"
@@ -2108,12 +2194,23 @@ services:
 volumes: {db_data: {}}
 EOF
             else
-                printf 'services:\n  site:\n    image: %s\n    restart: unless-stopped\n    ports: ["%s:%s"]\n' "$img_s" "$BR_DOCKER_PORT" "$iprt" > "${docker_dir}/compose.yaml"
+                cat > "${docker_dir}/compose.yaml" <<EOF
+services:
+  site:
+    image: ${img_s}
+    restart: unless-stopped
+    environment:
+      DB_TYPE: ${ddbt}
+      DB_NAME: /app/data/testdb1.db
+    volumes: [db_data:/app/data]
+    ports: ["${BR_DOCKER_PORT}:${iprt}"]
+volumes: {db_data: {}}
+EOF
             fi
         fi
 
         local up_err=""
-        if ! up_err="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate 2>&1)"; then
+        if ! up_err="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate --remove-orphans 2>&1)"; then
             TASK_ERR="docker compose up failed: $(tail -n 1 <<< "$up_err")"
             return 1
         fi
@@ -2127,13 +2224,13 @@ EOF
             curl -fsS -m 3 "http://127.0.0.1:${BR_DOCKER_PORT}" >/dev/null 2>&1 && cok=1 || cok=0
             [ "$pok" -eq 1 ] && [ "$cok" -eq 1 ] && break
 
-            if [ "$cok" -eq 0 ] && grep -q 'DB_TYPE:' "${docker_dir}/compose.yaml"; then
+            if [ "$used_fallback" -eq 1 ] && [ "$cok" -eq 0 ] && grep -q 'DB_TYPE:' "${docker_dir}/compose.yaml"; then
                 local slogs cur_t cand_t next_t=""
                 slogs="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp logs --tail 25 site 2>&1 || true)"
-                if grep -qi 'Unsupported DB_TYPE' <<< "$slogs"; then
+                if grep -qiE 'Unsupported DB_TYPE|rejected SSL upgrade|ConnectionRefusedError' <<< "$slogs"; then
                     cur_t="$(awk '/DB_TYPE:/{print $2; exit}' "${docker_dir}/compose.yaml" | tr -d "\"'")"
                     [[ "$tried_dbts" == *" ${cur_t} "* ]] || tried_dbts+="${cur_t} "
-                    for cand_t in mariadb mysql postgresql postgres sqlite; do
+                    for cand_t in mariadb mysql postgresql postgres sqlite sqlite3; do
                         if [[ "$tried_dbts" != *" ${cand_t} "* ]]; then
                             next_t="$cand_t"
                             tried_dbts+="${cand_t} "
@@ -2141,8 +2238,27 @@ EOF
                         fi
                     done
                     if [ -n "$next_t" ]; then
-                        sed -i -E "s/^([[:space:]]*DB_TYPE:[[:space:]]*).*/\1${next_t}/" "${docker_dir}/compose.yaml"
-                        (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate site) >/dev/null 2>&1 || true
+                        if [ "$next_t" = "sqlite" ] || [ "$next_t" = "sqlite3" ]; then
+                            local cur_img cur_ports
+                            cur_img="$(awk '/^[[:space:]]*image:/{img=$2} END{print img}' "${docker_dir}/compose.yaml")"
+                            cur_ports="$(grep -E 'ports:' "${docker_dir}/compose.yaml" | tail -n 1 | xargs)"
+                            cat > "${docker_dir}/compose.yaml" <<EOF
+services:
+  site:
+    image: ${cur_img}
+    restart: unless-stopped
+    environment:
+      DB_TYPE: ${next_t}
+      DB_NAME: /app/data/testdb1.db
+    volumes: [db_data:/app/data]
+    ${cur_ports}
+volumes: {db_data: {}}
+EOF
+                            (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate --remove-orphans) >/dev/null 2>&1 || true
+                        else
+                            sed -i -E "s/^([[:space:]]*DB_TYPE:[[:space:]]*).*/\1${next_t}/" "${docker_dir}/compose.yaml"
+                            (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate site) >/dev/null 2>&1 || true
+                        fi
                     fi
                 fi
             fi
@@ -2236,9 +2352,10 @@ EOF
             sleep 3
         done
 
-        local bad_hosts
+        local bad_hosts bad_reason
         bad_hosts="$(awk '/UNREACHABLE|FAILED!/{print $1}' <<< "$ping_out" | tr '\n' ',' | sed 's/,$//')"
-        TASK_ERR="ansible ping failed for: ${bad_hosts:-unknown}"
+        bad_reason="$(grep -oE '"msg": "[^"]+"' <<< "$ping_out" | head -n 1 || true)"
+        TASK_ERR="ansible ping failed for: ${bad_hosts:-unknown}${bad_reason:+ ($bad_reason)}"
         return 1
     }
 
