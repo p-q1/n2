@@ -1557,10 +1557,14 @@ server {
 
     location / {
         proxy_pass http://${HQ_RTR_WAN_IP}:${ISP_WEB_UPSTREAM_PORT};
-        proxy_set_header Host \$host;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$http_host;
+        proxy_set_header X-Forwarded-Port \$server_port;
+        proxy_redirect ~^http://([^/:]+)(/.*)\$ http://\$1:${ISP_WEB_LISTEN_PORT}\$2;
     }
 }
 
@@ -1570,10 +1574,14 @@ server {
 
     location / {
         proxy_pass http://${BR_RTR_WAN_IP}:${ISP_DOCKER_UPSTREAM_PORT};
-        proxy_set_header Host \$host;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host \$http_host;
+        proxy_set_header X-Forwarded-Port \$server_port;
+        proxy_redirect ~^http://([^/:]+)(/.*)\$ http://\$1:${ISP_DOCKER_LISTEN_PORT}\$2;
     }
 }
 EOF
