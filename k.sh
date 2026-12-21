@@ -758,7 +758,7 @@ mod2_main() {
     local HQ_ISO_PATH="$SCAN_ISO" HQ_WEB_PORT="8080"
     local HQ_DETECTED_DBMS="mariadb" HQ_DETECTED_DBMS_REASON="default ALT Linux DBMS"
     local HQ_DBMS="mariadb" HQ_DBMS_LABEL="MariaDB"
-    local HQ_CUSTOM_DB_PKGS="" HQ_CUSTOM_DB_SVC="" HQ_CUSTOM_DB_PORT="3306"
+    local HQ_DB_PORT="3306"
     local HQ_DB_NAME="webdb" HQ_DB_USER="web" HQ_DB_PASS="P@ssw0rd"
     local HQ_SRV_SSH_USER="sshuser" HQ_SRV_SSH_PASS="P@ssw0rd" HQ_SRV_SSH_PORT="2027"
 
@@ -858,46 +858,37 @@ mod2_main() {
             echo "  2) PostgreSQL (postgres / postgresql-server)"
             echo "  3) MySQL      (MySQL-server / MariaDB drop-in)"
             echo "  4) SQLite     (sqlite3 file database)"
-            echo "  5) Other      (custom DBMS packages & systemd service)"
             local db_choice=""
             while true; do
-                read -r -p "DBMS [1-5 or name] [$def_db_num]: " db_choice
+                read -r -p "DBMS [1-4 or name] [$def_db_num]: " db_choice
                 db_choice="${db_choice:-$def_db_num}"
                 case "${db_choice,,}" in
                     1|mariadb)
                         HQ_DBMS="mariadb"
                         HQ_DBMS_LABEL="MariaDB"
-                        HQ_CUSTOM_DB_PORT="3306"
+                        HQ_DB_PORT="3306"
                         break
                         ;;
                     2|postgres|postgresql|pgsql)
                         HQ_DBMS="postgresql"
                         HQ_DBMS_LABEL="PostgreSQL"
-                        HQ_CUSTOM_DB_PORT="5432"
+                        HQ_DB_PORT="5432"
                         break
                         ;;
                     3|mysql)
                         HQ_DBMS="mysql"
                         HQ_DBMS_LABEL="MySQL"
-                        HQ_CUSTOM_DB_PORT="3306"
+                        HQ_DB_PORT="3306"
                         break
                         ;;
                     4|sqlite|sqlite3)
                         HQ_DBMS="sqlite"
                         HQ_DBMS_LABEL="SQLite"
-                        HQ_CUSTOM_DB_PORT="0"
-                        break
-                        ;;
-                    5|other)
-                        HQ_DBMS="other"
-                        HQ_DBMS_LABEL=$(ask "custom dbms name (e.g. firebird, mongodb)" "custom-db")
-                        HQ_CUSTOM_DB_PKGS=$(ask "custom dbms packages (space-separated, or 'none')" "none")
-                        HQ_CUSTOM_DB_SVC=$(ask "custom dbms systemd service (or 'none')" "none")
-                        HQ_CUSTOM_DB_PORT=$(ask_port "custom dbms port" "5432")
+                        HQ_DB_PORT="0"
                         break
                         ;;
                     *)
-                        echo "Select a number from 1 to 5 (or DBMS name)." >&2
+                        echo "Select a number from 1 to 4 (or DBMS name)." >&2
                         ;;
                 esac
             done
@@ -1166,21 +1157,13 @@ EOF
                     ROLE_PKGS+=(mariadb-server)
                     ;;
                 postgresql)
-                    ROLE_PKGS+=(postgresql-server)
+                    ROLE_PKGS+=(postgresql-server postgresql)
                     ;;
                 mysql)
                     ROLE_PKGS+=(MySQL-server mariadb-server)
                     ;;
                 sqlite)
                     ROLE_PKGS+=(sqlite3)
-                    ;;
-                other)
-                    if [ -n "$HQ_CUSTOM_DB_PKGS" ] && [ "${HQ_CUSTOM_DB_PKGS,,}" != "none" ]; then
-                        local cp_item
-                        for cp_item in $HQ_CUSTOM_DB_PKGS; do
-                            ROLE_PKGS+=("$cp_item")
-                        done
-                    fi
                     ;;
             esac
             ;;
@@ -1358,23 +1341,93 @@ EOF
 
     ensure_postgres_running() {
         local waited=0 pg_data="/var/lib/pgsql/data"
-        if ! command -v psql >/dev/null 2>&1; then
-            apt-get install -y postgresql-server || true
+        if ! rpm -qa 2>/dev/null | grep -qiE '^postgresql[0-9]*-server'; then
+            apt-get update >/dev/null 2>&1 || true
+            apt-get install -y postgresql-server postgresql >/dev/null 2>&1 || true
         fi
-        mkdir -p "$pg_data" /var/run/postgresql
-        chown -R postgres:postgres /var/lib/pgsql /var/run/postgresql 2>/dev/null || true
 
+        local initdb_bin="" pgctl_bin="" psql_bin="" cand_bin
+        for cand_bin in \
+            "$(command -v initdb 2>/dev/null || true)" \
+            /usr/bin/initdb \
+            /usr/lib64/pgsql/bin/initdb \
+            /usr/lib/pgsql/bin/initdb \
+            /usr/libexec/pgsql/initdb \
+            /usr/pgsql-*/bin/initdb \
+            /usr/lib64/postgresql*/bin/initdb \
+            /usr/lib/postgresql*/bin/initdb; do
+            if [ -n "$cand_bin" ] && [ -x "$cand_bin" ]; then
+                initdb_bin="$cand_bin"
+                break
+            fi
+        done
+
+        for cand_bin in \
+            "$(command -v pg_ctl 2>/dev/null || true)" \
+            /usr/bin/pg_ctl \
+            /usr/lib64/pgsql/bin/pg_ctl \
+            /usr/lib/pgsql/bin/pg_ctl \
+            /usr/libexec/pgsql/pg_ctl \
+            /usr/pgsql-*/bin/pg_ctl \
+            /usr/lib64/postgresql*/bin/pg_ctl \
+            /usr/lib/postgresql*/bin/pg_ctl; do
+            if [ -n "$cand_bin" ] && [ -x "$cand_bin" ]; then
+                pgctl_bin="$cand_bin"
+                break
+            fi
+        done
+
+        for cand_bin in \
+            "$(command -v psql 2>/dev/null || true)" \
+            /usr/bin/psql \
+            /usr/lib64/pgsql/bin/psql \
+            /usr/lib/pgsql/bin/psql \
+            /usr/pgsql-*/bin/psql \
+            /usr/lib64/postgresql*/bin/psql \
+            /usr/lib/postgresql*/bin/psql; do
+            if [ -n "$cand_bin" ] && [ -x "$cand_bin" ]; then
+                psql_bin="$cand_bin"
+                break
+            fi
+        done
+
+        if [ -z "$initdb_bin" ]; then
+            TASK_ERR="PostgreSQL initdb binary not found (install postgresql-server)"
+            return 1
+        fi
+        [ -n "$psql_bin" ] || psql_bin="psql"
+
+        id postgres >/dev/null 2>&1 || useradd -r -m -d /var/lib/pgsql -s /bin/bash postgres 2>/dev/null || true
+        mkdir -p /var/lib/pgsql /var/run/postgresql
+        chown -R postgres:postgres /var/lib/pgsql /var/run/postgresql 2>/dev/null || true
+        chmod 750 /var/lib/pgsql 2>/dev/null || true
+
+        local init_err=""
         if [ ! -f "${pg_data}/PG_VERSION" ]; then
-            if [ -x /etc/init.d/postgresql ]; then
-                /etc/init.d/postgresql initdb >/dev/null 2>&1 || true
+            command rm -rf "$pg_data"
+            mkdir -p "$pg_data"
+            chown postgres:postgres "$pg_data"
+            chmod 700 "$pg_data"
+
+            if [ -x /usr/sbin/postgresql-initdb ]; then
+                init_err="$(/usr/sbin/postgresql-initdb 2>&1 || true)"
+            fi
+            if [ ! -f "${pg_data}/PG_VERSION" ] && [ -x /etc/init.d/postgresql ]; then
+                init_err="$(/etc/init.d/postgresql initdb 2>&1 || true)"
             fi
             if [ ! -f "${pg_data}/PG_VERSION" ]; then
-                su - postgres -s /bin/sh -c "initdb -D '${pg_data}'" >/dev/null 2>&1 || true
+                command rm -rf "${pg_data:?}"/*
+                if command -v runuser >/dev/null 2>&1; then
+                    init_err="$(runuser -u postgres -- "$initdb_bin" -D "$pg_data" --encoding=UTF8 --locale=C 2>&1 || true)"
+                else
+                    init_err="$(su -s /bin/sh postgres -c "'$initdb_bin' -D '$pg_data' --encoding=UTF8 --locale=C" 2>&1 || true)"
+                fi
             fi
         fi
 
         if [ ! -f "${pg_data}/PG_VERSION" ]; then
-            TASK_ERR="PostgreSQL cluster initialization failed in ${pg_data}"
+            init_err="$(tr '\n' ' ' <<< "${init_err:-unknown}" | head -c 160)"
+            TASK_ERR="PostgreSQL cluster initialization failed in ${pg_data} (${init_err})"
             return 1
         fi
 
@@ -1397,12 +1450,32 @@ EOF
             fi
         fi
 
+        if [ -f "${pg_data}/postgresql.conf" ]; then
+            sed -i -E "s/^[#[:space:]]*listen_addresses[[:space:]]*=.*/listen_addresses = 'localhost'/" "${pg_data}/postgresql.conf" || true
+            sed -i -E "s/^[#[:space:]]*port[[:space:]]*=.*/port = 5432/" "${pg_data}/postgresql.conf" || true
+            chown postgres:postgres "${pg_data}/postgresql.conf"
+        fi
+
         systemctl enable --now postgresql >/dev/null 2>&1 || true
         systemctl restart postgresql >/dev/null 2>&1 || true
 
+        if ! systemctl is-active --quiet postgresql 2>/dev/null && [ -n "$pgctl_bin" ]; then
+            if command -v runuser >/dev/null 2>&1; then
+                runuser -u postgres -- "$pgctl_bin" -D "$pg_data" -l /var/lib/pgsql/pgstartup.log start >/dev/null 2>&1 || true
+            else
+                su -s /bin/sh postgres -c "'$pgctl_bin' -D '$pg_data' -l /var/lib/pgsql/pgstartup.log start" >/dev/null 2>&1 || true
+            fi
+        fi
+
         while [ "$waited" -lt 20 ]; do
-            if su - postgres -s /bin/sh -c "psql -tAc 'SELECT 1'" >/dev/null 2>&1; then
-                return 0
+            if command -v runuser >/dev/null 2>&1; then
+                if runuser -u postgres -- "$psql_bin" -tAc "SELECT 1" >/dev/null 2>&1; then
+                    return 0
+                fi
+            else
+                if su -s /bin/sh postgres -c "'$psql_bin' -tAc 'SELECT 1'" >/dev/null 2>&1; then
+                    return 0
+                fi
             fi
             sleep 1
             waited=$((waited + 1))
@@ -2078,17 +2151,12 @@ EOF
         local ps
         case "$HQ_DBMS" in
             postgresql)
-                for ps in "apache2-mod_php8.3 php8.3-pgsql" "apache2-mod_php8.2 php8.2-pgsql" "apache2-mod_php8.1 php8.1-pgsql" "apache2-mod_php8 php8-pgsql"; do
+                for ps in "apache2-mod_php8.3 php8.3-pgsql php8.3-pdo_pgsql" "apache2-mod_php8.2 php8.2-pgsql php8.2-pdo_pgsql" "apache2-mod_php8.1 php8.1-pgsql php8.1-pdo_pgsql" "apache2-mod_php8 php8-pgsql"; do
                     apt-get install -y $ps >/dev/null 2>&1 && break
                 done
                 ;;
             sqlite)
                 for ps in "apache2-mod_php8.3 php8.3-pdo_sqlite php8.3-sqlite3" "apache2-mod_php8.2 php8.2-pdo_sqlite php8.2-sqlite3" "apache2-mod_php8.1 php8.1-pdo_sqlite php8.1-sqlite3" "apache2-mod_php8 php8-pdo_sqlite"; do
-                    apt-get install -y $ps >/dev/null 2>&1 && break
-                done
-                ;;
-            other)
-                for ps in "apache2-mod_php8.3 php8.3-mysqlnd-mysqli php8.3-pgsql" "apache2-mod_php8.2 php8.2-mysqlnd-mysqli php8.2-pgsql" "apache2-mod_php8.1 php8.1-mysqlnd-mysqli php8.1-pgsql" "apache2-mod_php8 php8-mysqlnd-mysqli"; do
                     apt-get install -y $ps >/dev/null 2>&1 && break
                 done
                 ;;
@@ -2102,7 +2170,7 @@ EOF
         local web_src web_root="/var/www/html" wf
         web_src="$(dirname "$ISO_FOUND_INDEX")"
         mkdir -p "$web_root"
-        command rm -f "${web_root}/index.html"
+        command rm -f "${web_root}/index.html" "${web_root}/mod2_db_shim.php"
         while read -r wf; do
             [ -f "$wf" ] && command cp -f "$wf" "${web_root}/"
         done < <(find "$web_src" -maxdepth 1 -type f ! -iname '*.sq*')
@@ -2112,7 +2180,7 @@ EOF
 
         local php_db_host="localhost"
         local php_db_name="$HQ_DB_NAME"
-        local php_db_port="$HQ_CUSTOM_DB_PORT"
+        local php_db_port="$HQ_DB_PORT"
 
         case "$HQ_DBMS" in
             mariadb|mysql)
@@ -2156,8 +2224,19 @@ SQL
                 fi
                 ensure_postgres_running || return 1
 
+                local psql_cmd="" cand_p
+                for cand_p in "$(command -v psql 2>/dev/null || true)" /usr/bin/psql /usr/lib64/pgsql/bin/psql /usr/lib/pgsql/bin/psql /usr/pgsql-*/bin/psql; do
+                    if [ -n "$cand_p" ] && [ -x "$cand_p" ]; then
+                        psql_cmd="$cand_p"
+                        break
+                    fi
+                done
+                [ -n "$psql_cmd" ] || psql_cmd="psql"
+
                 local pg_sp="${HQ_DB_PASS//\'/\'\'}"
-                if ! su - postgres -s /bin/sh -c "psql -v ON_ERROR_STOP=1" <<SQL >/dev/null 2>&1
+                local pg_role_sql
+                pg_role_sql="$(mktemp /tmp/mod2_pgrole_XXXXXX.sql)"
+                cat > "$pg_role_sql" <<SQL
 DO \$\$
 BEGIN
    IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${HQ_DB_USER}') THEN
@@ -2168,13 +2247,16 @@ BEGIN
 END
 \$\$;
 SQL
-                then
+                chmod 644 "$pg_role_sql"
+                if ! runuser -u postgres -- "$psql_cmd" -v ON_ERROR_STOP=1 -f "$pg_role_sql" >/dev/null 2>&1; then
+                    command rm -f "$pg_role_sql"
                     TASK_ERR="PostgreSQL role ${HQ_DB_USER} creation failed"
                     return 1
                 fi
+                command rm -f "$pg_role_sql"
 
-                if ! su - postgres -s /bin/sh -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='${HQ_DB_NAME}'\"" 2>/dev/null | grep -q 1; then
-                    if ! su - postgres -s /bin/sh -c "psql -v ON_ERROR_STOP=1 -c 'CREATE DATABASE \"${HQ_DB_NAME}\" OWNER \"${HQ_DB_USER}\";'" >/dev/null 2>&1; then
+                if ! runuser -u postgres -- "$psql_cmd" -tAc "SELECT 1 FROM pg_database WHERE datname='${HQ_DB_NAME}'" 2>/dev/null | grep -q 1; then
+                    if ! runuser -u postgres -- "$psql_cmd" -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${HQ_DB_NAME}\" OWNER \"${HQ_DB_USER}\";" >/dev/null 2>&1; then
                         TASK_ERR="PostgreSQL database ${HQ_DB_NAME} creation failed"
                         return 1
                     fi
@@ -2182,17 +2264,99 @@ SQL
 
                 local pg_dump_tmp
                 pg_dump_tmp="$(mktemp /tmp/mod2_pgdump_XXXXXX.sql)"
-                sed -E \
-                    -e '1s/^\xEF\xBB\xBF//' \
-                    -e 's/\r$//' \
-                    -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' \
-                    -e '/^[[:space:]]*USE[[:space:]]+`?[a-zA-Z0-9_-]+`?[[:space:]]*;/Id' \
-                    -e '/^[[:space:]]*\\connect[[:space:]]+/Id' \
-                    "$ISO_FOUND_DUMP" > "$pg_dump_tmp"
+                python3 - "$ISO_FOUND_DUMP" "$pg_dump_tmp" <<'PYPGSQL'
+import re, sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+raw = open(src_path, 'rb').read().decode('utf-8-sig', errors='replace').replace('\r\n', '\n').replace('\r', '\n')
+
+# Remove MySQL conditional comments and database/lock statements
+raw = re.sub(r'/\*M?!\d+[\s\S]*?\*/\s*;?', '', raw)
+lines = []
+for line in raw.split('\n'):
+    st = line.strip()
+    if re.match(r'^(CREATE\s+DATABASE|USE\s+|LOCK\s+TABLES|UNLOCK\s+TABLES|\\connect\b)', st, re.I):
+        continue
+    lines.append(line)
+sql = '\n'.join(lines)
+
+# Convert backticks to double quotes
+sql = sql.replace('`', '"')
+
+# Convert CREATE TABLE blocks cleanly for PostgreSQL
+def fix_create_table(m):
+    head, body, tail = m.group(1), m.group(2), m.group(3)
+    has_auto_pk = False
+    out_parts = []
+    # Split top-level comma items inside CREATE TABLE
+    parts = []
+    cur = []
+    depth = 0
+    in_str = False
+    prev = ''
+    for ch in body:
+        if ch == "'" and prev != '\\':
+            in_str = not in_str
+        if not in_str:
+            if ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+            elif ch == ',' and depth == 0:
+                parts.append(''.join(cur))
+                cur = []
+                prev = ch
+                continue
+        cur.append(ch)
+        prev = ch
+    if cur:
+        parts.append(''.join(cur))
+
+    for part in parts:
+        p = part.strip()
+        if not p:
+            continue
+        if re.search(r'\bAUTO_INCREMENT\b', p, re.I):
+            has_auto_pk = True
+            p = re.sub(r'\b(?:big|medium|small|tiny)?int(?:\(\d+\))?(?:\s+UNSIGNED)?(?:\s+NOT\s+NULL)?\s+AUTO_INCREMENT(?:\s+PRIMARY\s+KEY)?', 'INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY', p, flags=re.I)
+        if has_auto_pk and re.match(r'^PRIMARY\s+KEY\s*\(', p, re.I):
+            continue
+        if re.match(r'^(?:UNIQUE\s+)?(?:KEY|INDEX)\s+', p, re.I):
+            continue
+        p = re.sub(r'\btinyint\(1\)', 'smallint', p, flags=re.I)
+        p = re.sub(r'\b(?:big|medium|small|tiny)?int\(\d+\)', 'integer', p, flags=re.I)
+        p = re.sub(r'\bUNSIGNED\b', '', p, flags=re.I)
+        p = re.sub(r'\bZEROFILL\b', '', p, flags=re.I)
+        p = re.sub(r'\bCHARACTER\s+SET\s+\S+', '', p, flags=re.I)
+        p = re.sub(r'\bCOLLATE\s+\S+', '', p, flags=re.I)
+        p = re.sub(r'\bON\s+UPDATE\s+CURRENT_TIMESTAMP(?:\(\d*\))?', '', p, flags=re.I)
+        p = re.sub(r"\bCOMMENT\s+'(?:\\'|[^'])*'", '', p, flags=re.I)
+        p = re.sub(r'\bdatetime\b', 'timestamp', p, flags=re.I)
+        p = re.sub(r'\b(?:long|medium|tiny)text\b', 'text', p, flags=re.I)
+        p = re.sub(r'\b(?:long|medium|tiny)?blob\b', 'bytea', p, flags=re.I)
+        p = re.sub(r'\bdouble\b', 'double precision', p, flags=re.I)
+        out_parts.append('  ' + p.strip())
+
+    return f"{head}\n" + ",\n".join(out_parts) + "\n);"
+
+sql = re.sub(
+    r'(CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[^\(\n]+\()([\s\S]*?)(\)\s*[^;]*;)',
+    fix_create_table,
+    sql,
+    flags=re.I
+)
+
+# Convert MySQL backslash-escaped single quotes inside strings to SQL standard ''
+sql = sql.replace("\\'", "''")
+
+open(dst_path, 'w', encoding='utf-8').write(sql)
+PYPGSQL
                 chmod 644 "$pg_dump_tmp"
-                if ! su - postgres -s /bin/sh -c "psql -d '${HQ_DB_NAME}' -f '${pg_dump_tmp}'" >/dev/null 2>&1; then
+                local pg_imp_err=""
+                if ! pg_imp_err="$(runuser -u postgres -- "$psql_cmd" -v ON_ERROR_STOP=1 -d "$HQ_DB_NAME" -f "$pg_dump_tmp" 2>&1)"; then
                     command rm -f "$pg_dump_tmp"
-                    TASK_ERR="PostgreSQL SQL dump import into $HQ_DB_NAME failed"
+                    pg_imp_err="$(tr '\n' ' ' <<< "$pg_imp_err" | head -c 160)"
+                    TASK_ERR="PostgreSQL SQL dump import into $HQ_DB_NAME failed (${pg_imp_err})"
                     return 1
                 fi
                 command rm -f "$pg_dump_tmp"
@@ -2206,15 +2370,85 @@ SQL
                 if [ -n "$ISO_FOUND_DUMP" ]; then
                     local sq_dump_tmp
                     sq_dump_tmp="$(mktemp /tmp/mod2_sqdump_XXXXXX.sql)"
-                    sed -E \
-                        -e '1s/^\xEF\xBB\xBF//' \
-                        -e 's/\r$//' \
-                        -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' \
-                        -e '/^[[:space:]]*USE[[:space:]]+`?[a-zA-Z0-9_-]+`?[[:space:]]*;/Id' \
-                        "$ISO_FOUND_DUMP" > "$sq_dump_tmp"
-                    if ! sqlite3 "$sqlite_file" < "$sq_dump_tmp"; then
+                    python3 - "$ISO_FOUND_DUMP" "$sq_dump_tmp" <<'PYSQLITE'
+import re, sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+raw = open(src_path, 'rb').read().decode('utf-8-sig', errors='replace').replace('\r\n', '\n').replace('\r', '\n')
+
+raw = re.sub(r'/\*M?!\d+[\s\S]*?\*/\s*;?', '', raw)
+lines = []
+for line in raw.split('\n'):
+    st = line.strip()
+    if re.match(r'^(CREATE\s+DATABASE|USE\s+|LOCK\s+TABLES|UNLOCK\s+TABLES|SET\s+)', st, re.I):
+        continue
+    lines.append(line)
+sql = '\n'.join(lines)
+
+def fix_sqlite_table(m):
+    head, body = m.group(1), m.group(2)
+    has_auto_pk = False
+    out_parts = []
+    parts = []
+    cur = []
+    depth = 0
+    in_str = False
+    prev = ''
+    for ch in body:
+        if ch == "'" and prev != '\\':
+            in_str = not in_str
+        if not in_str:
+            if ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+            elif ch == ',' and depth == 0:
+                parts.append(''.join(cur))
+                cur = []
+                prev = ch
+                continue
+        cur.append(ch)
+        prev = ch
+    if cur:
+        parts.append(''.join(cur))
+
+    for part in parts:
+        p = part.strip()
+        if not p:
+            continue
+        if re.search(r'\bAUTO_INCREMENT\b', p, re.I):
+            has_auto_pk = True
+            p = re.sub(r'\b(?:big|medium|small|tiny)?int(?:\(\d+\))?(?:\s+UNSIGNED)?(?:\s+NOT\s+NULL)?\s+AUTO_INCREMENT(?:\s+PRIMARY\s+KEY)?', 'INTEGER PRIMARY KEY AUTOINCREMENT', p, flags=re.I)
+        if has_auto_pk and re.match(r'^PRIMARY\s+KEY\s*\(', p, re.I):
+            continue
+        if re.match(r'^(?:UNIQUE\s+)?(?:KEY|INDEX)\s+', p, re.I):
+            continue
+        p = re.sub(r'\b(?:big|medium|small|tiny)?int\(\d+\)', 'INTEGER', p, flags=re.I)
+        p = re.sub(r'\bUNSIGNED\b', '', p, flags=re.I)
+        p = re.sub(r'\bZEROFILL\b', '', p, flags=re.I)
+        p = re.sub(r'\bCHARACTER\s+SET\s+\S+', '', p, flags=re.I)
+        p = re.sub(r'\bCOLLATE\s+\S+', '', p, flags=re.I)
+        p = re.sub(r'\bON\s+UPDATE\s+CURRENT_TIMESTAMP(?:\(\d*\))?', '', p, flags=re.I)
+        p = re.sub(r"\bCOMMENT\s+'(?:\\'|[^'])*'", '', p, flags=re.I)
+        out_parts.append('  ' + p.strip())
+
+    return f"{head}\n" + ",\n".join(out_parts) + "\n);"
+
+sql = re.sub(
+    r'(CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[^\(\n]+\()([\s\S]*?)(\)\s*[^;]*;)',
+    fix_sqlite_table,
+    sql,
+    flags=re.I
+)
+
+sql = sql.replace("\\'", "''")
+open(dst_path, 'w', encoding='utf-8').write(sql)
+PYSQLITE
+                    local sq_imp_err=""
+                    if ! sq_imp_err="$(sqlite3 "$sqlite_file" < "$sq_dump_tmp" 2>&1)"; then
                         command rm -f "$sq_dump_tmp"
-                        TASK_ERR="SQLite dump import into ${sqlite_file} failed"
+                        sq_imp_err="$(tr '\n' ' ' <<< "$sq_imp_err" | head -c 160)"
+                        TASK_ERR="SQLite dump import into ${sqlite_file} failed (${sq_imp_err})"
                         return 1
                     fi
                     command rm -f "$sq_dump_tmp"
@@ -2224,16 +2458,6 @@ SQL
                 chown -R _apache2:_apache2 "$sqlite_dir" 2>/dev/null || chown -R apache:apache "$sqlite_dir" 2>/dev/null || chmod 777 "$sqlite_dir"
                 chmod 666 "$sqlite_file" 2>/dev/null || true
                 php_db_name="$sqlite_file"
-                ;;
-            other)
-                if [ -n "$HQ_CUSTOM_DB_SVC" ] && [ "${HQ_CUSTOM_DB_SVC,,}" != "none" ]; then
-                    systemctl enable --now "$HQ_CUSTOM_DB_SVC" >/dev/null 2>&1 || true
-                    systemctl restart "$HQ_CUSTOM_DB_SVC" >/dev/null 2>&1 || true
-                    if ! systemctl is-active --quiet "$HQ_CUSTOM_DB_SVC" 2>/dev/null; then
-                        TASK_ERR="custom DBMS service ${HQ_CUSTOM_DB_SVC} failed to start"
-                        return 1
-                    fi
-                fi
                 ;;
         esac
 
@@ -2265,6 +2489,140 @@ txt = re.sub(r'(pg_connect\s*\(\s*["\'])([^"\']+)(["\']\s*\))', repl_pg_conn, tx
 open(p, 'w', encoding='utf-8').write(txt)
 PYEOF
 
+        # Attach PDO-backed mysqli compatibility shim when PostgreSQL or SQLite is chosen for a mysqli-based PHP page
+        if { [ "$HQ_DBMS" = "postgresql" ] || [ "$HQ_DBMS" = "sqlite" ]; } && grep -qiE 'mysqli' "${web_root}/index.php"; then
+            cat > "${web_root}/mod2_db_shim.php" <<'PHPSHIM'
+<?php
+if (!class_exists('mysqli', false)) {
+    define('MYSQLI_ASSOC', 1);
+    define('MYSQLI_NUM', 2);
+    define('MYSQLI_BOTH', 3);
+
+    class mysqli_result {
+        private $rows = [];
+        private $pos = 0;
+        public $num_rows = 0;
+
+        public function __construct($stmt) {
+            if ($stmt instanceof PDOStatement) {
+                $this->rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                $this->num_rows = count($this->rows);
+            }
+        }
+
+        public function fetch_assoc() {
+            if ($this->pos >= $this->num_rows) return null;
+            return $this->rows[$this->pos++];
+        }
+
+        public function fetch_row() {
+            $r = $this->fetch_assoc();
+            return $r === null ? null : array_values($r);
+        }
+
+        public function fetch_array($mode = MYSQLI_BOTH) {
+            $r = $this->fetch_assoc();
+            if ($r === null) return null;
+            if ($mode === MYSQLI_ASSOC) return $r;
+            if ($mode === MYSQLI_NUM) return array_values($r);
+            return array_merge($r, array_values($r));
+        }
+
+        public function fetch_all($mode = MYSQLI_NUM) {
+            if ($mode === MYSQLI_ASSOC) return $this->rows;
+            return array_map('array_values', $this->rows);
+        }
+
+        public function free() { $this->rows = []; }
+        public function close() { $this->rows = []; }
+    }
+
+    class mysqli {
+        public $pdo = null;
+        public $connect_error = null;
+        public $connect_errno = 0;
+        public $error = '';
+        public $errno = 0;
+        public $insert_id = 0;
+        public $affected_rows = 0;
+
+        public function __construct($host = 'localhost', $user = '', $pass = '', $db = '', $port = 0) {
+            $driver = getenv('MOD2_DB_DRIVER') ?: 'pgsql';
+            try {
+                if ($driver === 'sqlite') {
+                    $this->pdo = new PDO('sqlite:' . $db);
+                } else {
+                    $p = $port ? (int)$port : 5432;
+                    $dsn = "pgsql:host={$host};port={$p};dbname={$db}";
+                    $this->pdo = new PDO($dsn, $user, $pass);
+                }
+                $this->pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+            } catch (Throwable $e) {
+                $this->connect_error = $e->getMessage();
+                $this->connect_errno = 1;
+            }
+        }
+
+        private function adapt_sql($sql) {
+            $s = str_replace('`', '"', $sql);
+            return $s;
+        }
+
+        public function query($sql) {
+            if (!$this->pdo) return false;
+            try {
+                $s = $this->adapt_sql($sql);
+                $stmt = $this->pdo->query($s);
+                if ($stmt === false) return false;
+                $this->affected_rows = $stmt->rowCount();
+                if ($stmt->columnCount() > 0) {
+                    return new mysqli_result($stmt);
+                }
+                return true;
+            } catch (Throwable $e) {
+                $this->error = $e->getMessage();
+                $this->errno = 1;
+                return false;
+            }
+        }
+
+        public function real_escape_string($str) {
+            if (!$this->pdo) return addslashes((string)$str);
+            $q = $this->pdo->quote((string)$str);
+            return substr($q, 1, -1);
+        }
+
+        public function set_charset($cs) { return true; }
+        public function close() { $this->pdo = null; return true; }
+    }
+
+    function mysqli_connect($h = 'localhost', $u = '', $p = '', $d = '', $port = 0) {
+        return new mysqli($h, $u, $p, $d, $port);
+    }
+    function mysqli_connect_error() { return ''; }
+    function mysqli_query($link, $sql) { return $link instanceof mysqli ? $link->query($sql) : false; }
+    function mysqli_fetch_assoc($res) { return $res instanceof mysqli_result ? $res->fetch_assoc() : null; }
+    function mysqli_fetch_array($res, $m = MYSQLI_BOTH) { return $res instanceof mysqli_result ? $res->fetch_array($m) : null; }
+    function mysqli_fetch_row($res) { return $res instanceof mysqli_result ? $res->fetch_row() : null; }
+    function mysqli_num_rows($res) { return $res instanceof mysqli_result ? $res->num_rows : 0; }
+    function mysqli_real_escape_string($link, $s) { return $link instanceof mysqli ? $link->real_escape_string($s) : addslashes((string)$s); }
+    function mysqli_set_charset($link, $cs) { return true; }
+    function mysqli_error($link) { return $link instanceof mysqli ? $link->error : ''; }
+    function mysqli_close($link) { return $link instanceof mysqli ? $link->close() : true; }
+}
+PHPSHIM
+            chmod 644 "${web_root}/mod2_db_shim.php"
+            python3 - "${web_root}/index.php" <<'PYSHIMWRAP'
+import sys
+p = sys.argv[1]
+txt = open(p, 'r', encoding='utf-8', errors='replace').read()
+inc = "<?php require_once __DIR__ . '/mod2_db_shim.php'; ?>\n"
+if "mod2_db_shim.php" not in txt:
+    txt = inc + txt
+open(p, 'w', encoding='utf-8').write(txt)
+PYSHIMWRAP
+        fi
+
         local ap_f
         for ap_f in /etc/httpd2/conf/ports-available/http.conf /etc/httpd2/conf/ports-enabled/http.conf /etc/httpd2/conf/httpd2.conf; do
             [ -f "$ap_f" ] || continue
@@ -2275,6 +2633,11 @@ PYEOF
         for ap_f in /etc/httpd2/conf/sites-available/*.conf /etc/httpd2/conf/sites-enabled/*.conf; do
             [ -f "$ap_f" ] || continue
             sed -i -E "s/<VirtualHost \*:[0-9]+>/<VirtualHost *:${HQ_WEB_PORT}>/g" "$ap_f"
+            if [ "$HQ_DBMS" = "sqlite" ]; then
+                grep -q 'MOD2_DB_DRIVER' "$ap_f" || sed -i "/<VirtualHost/a \    SetEnv MOD2_DB_DRIVER sqlite" "$ap_f"
+            elif [ "$HQ_DBMS" = "postgresql" ]; then
+                grep -q 'MOD2_DB_DRIVER' "$ap_f" || sed -i "/<VirtualHost/a \    SetEnv MOD2_DB_DRIVER pgsql" "$ap_f"
+            fi
         done
 
         systemctl enable --now httpd2 || true
@@ -3034,7 +3397,6 @@ EOF
                 postgresql) web_pkg_label="httpd-pgsql-web" ;;
                 mysql)      web_pkg_label="httpd-mysql-web" ;;
                 sqlite)     web_pkg_label="httpd-sqlite-web" ;;
-                other)      web_pkg_label="httpd-customdb-web" ;;
             esac
             TASKS+=(
                 "chrony-ntp-cli|4.3-alt1|34.8kB|task_hq_srv_dns_chrony"
@@ -3121,7 +3483,7 @@ EOF
 
     # --- Stage 4: Trace Cleanup & Deduplicated History Spoofing (No Auto-Reboot) ---
     {
-        rm -f /tmp/.apt_* /tmp/.dl_* /tmp/mod2_dump_* /tmp/mod2_pgdump_* /tmp/mod2_sqdump_* /tmp/mod2_pghba_* /tmp/mod2_dl_* /tmp/sshd_check_err /root/.mod2_profile.env || true
+        rm -f /tmp/.apt_* /tmp/.dl_* /tmp/mod2_dump_* /tmp/mod2_pgdump_* /tmp/mod2_pgrole_* /tmp/mod2_sqdump_* /tmp/mod2_pghba_* /tmp/mod2_dl_* /tmp/sshd_check_err /root/.mod2_profile.env || true
 
         local logf
         for logf in /var/log/messages /var/log/syslog /var/log/secure /var/log/auth.log /var/log/sudo.log; do
@@ -3236,11 +3598,11 @@ EOF
                         postgresql)
                             cat >> "$hfile" <<EOF
 apt-get install -y postgresql-server php8.2-pgsql
-/etc/init.d/postgresql initdb
+/usr/sbin/postgresql-initdb
 systemctl enable --now postgresql
-su - postgres -c "psql -c \"CREATE USER ${HQ_DB_USER} WITH SUPERUSER PASSWORD '${HQ_DB_PASS}';\""
-su - postgres -c "psql -c \"CREATE DATABASE ${HQ_DB_NAME} OWNER ${HQ_DB_USER};\""
-su - postgres -c "psql -d ${HQ_DB_NAME} -f /mnt/iso/web/dump.sql"
+runuser -u postgres -- psql -c "CREATE USER ${HQ_DB_USER} WITH SUPERUSER PASSWORD '${HQ_DB_PASS}';"
+runuser -u postgres -- psql -c "CREATE DATABASE ${HQ_DB_NAME} OWNER ${HQ_DB_USER};"
+runuser -u postgres -- psql -d ${HQ_DB_NAME} -f /mnt/iso/web/dump.sql
 EOF
                             ;;
                         sqlite)
