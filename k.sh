@@ -455,8 +455,8 @@ mod2_main() {
     echo "DISK: ${SCAN_DISK} | ISO: ${SCAN_ISO}"
     echo ""
     echo "--- GUIDE ---"
-    echo "1. Power on all VMs first. Local IP is auto-detected; enter peer IPs with masks (IP/CIDR)."
-    echo "2. Press [Enter] to accept [default]. SSH user for Ansible is created immediately after confirmation."
+    echo "1. Press [Enter] to accept [default]. Local IP is auto-detected; enter peer IPs as IP/CIDR."
+    echo "2. SSH user is created immediately after confirmation. Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, BR-RTR."
     echo ""
 
     # --- Stage 2: Upfront Interactive Questionnaire (No System Changes Yet) ---
@@ -591,8 +591,8 @@ mod2_main() {
     BR_SRV_NET=$(calc_net "$BR_SRV_CIDR")
     HQ_CLI_NET=$(calc_net "$HQ_CLI_CIDR")
 
-    # Role-specific variables & defaults (port 8080 everywhere by default!)
-    local ISP_NTP_UPSTREAM="pool.ntp.org" ISP_STRATUM="5" ISP_USE_SITES="y"
+    # Role-specific variables & defaults (port 8080 everywhere by default)
+    local ISP_NTP_UPSTREAM="none" ISP_STRATUM="5" ISP_USE_SITES="y"
     local ISP_WEB_PORT="8080" ISP_WEB_LOGIN="WEB" ISP_WEB_PASS="P@ssw0rd" ISP_DOCKER_PORT="8080"
     local ISP_SSH_USER="net_admin" ISP_SSH_PASS="P@ssw0rd" ISP_SSH_PORT="22"
 
@@ -635,8 +635,8 @@ mod2_main() {
     echo "--- Role Parameters ($MACHINE) ---"
     case "$MACHINE" in
         ISP)
-            ISP_NTP_UPSTREAM=$(ask "ntp server" "pool.ntp.org")
-            ISP_STRATUM=$(ask_int_range "local fallback stratum" "5" 1 15)
+            ISP_STRATUM=$(ask_int_range "local chrony stratum" "5" 1 15)
+            ISP_NTP_UPSTREAM=$(ask "upstream ntp pool ('none' = pure stratum $ISP_STRATUM)" "none")
             ISP_USE_SITES=$(ask_yn "use sites [y/n]" "y")
             if [ "$ISP_USE_SITES" = "y" ]; then
                 ISP_WEB_PORT=$(ask_port "web port" "8080")
@@ -644,6 +644,9 @@ mod2_main() {
                 ISP_WEB_PASS=$(ask_secret "web password" "P@ssw0rd")
                 ISP_DOCKER_PORT=$(ask_port "docker port" "8080")
             fi
+            echo ""
+            echo "[!] WARNING: SSH user will be created immediately on ISP after confirmation."
+            echo "    Do NOT run the script on BR-SRV until SSH users are verified/created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             ISP_SSH_USER=$(ask "ansible ssh user (local)" "net_admin")
             ISP_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
             ISP_SSH_PORT=$(ask_port "local sshd port" "22")
@@ -660,6 +663,9 @@ mod2_main() {
             HQ_RTR_WEB_INT=$(ask_port "web int port" "8080")
             HQ_RTR_SSH_EXT=$(ask_port "ssh ext port (to hq-srv)" "2027")
             HQ_RTR_SSH_INT=$(ask_port "ssh int port (to hq-srv)" "2027")
+            echo ""
+            echo "[!] WARNING: SSH user will be created immediately on HQ-RTR after confirmation."
+            echo "    Do NOT run the script on BR-SRV until SSH users are verified/created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             HQ_RTR_SSH_USER=$(ask "ansible ssh user (local)" "net_admin")
             HQ_RTR_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
             HQ_RTR_MGMT_SSH_PORT=$(ask_port "local sshd port" "22")
@@ -669,6 +675,9 @@ mod2_main() {
             BR_RTR_DOC_INT=$(ask_port "docker int port" "8080")
             BR_RTR_SSH_EXT=$(ask_port "ssh ext port (to br-srv)" "2027")
             BR_RTR_SSH_INT=$(ask_port "ssh int port (to br-srv)" "2027")
+            echo ""
+            echo "[!] WARNING: SSH user will be created immediately on BR-RTR after confirmation."
+            echo "    Do NOT run the script on BR-SRV until SSH users are verified/created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             BR_RTR_SSH_USER=$(ask "ansible ssh user (local)" "net_admin")
             BR_RTR_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
             BR_RTR_MGMT_SSH_PORT=$(ask_port "local sshd port" "22")
@@ -683,11 +692,20 @@ mod2_main() {
             HQ_DB_NAME=$(ask "db name" "webdb")
             HQ_DB_USER=$(ask "db user" "web")
             HQ_DB_PASS=$(ask_secret "db password" "P@ssw0rd")
+            echo ""
+            echo "[!] WARNING: SSH user will be created immediately on HQ-SRV after confirmation."
+            echo "    Do NOT run the script on BR-SRV until SSH users are verified/created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             HQ_SRV_SSH_USER=$(ask "ansible ssh user (local)" "sshuser")
             HQ_SRV_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
             HQ_SRV_SSH_PORT=$(ask_port "local sshd port" "2027")
             ;;
         BR-SRV)
+            echo ""
+            echo "=========================================================================="
+            echo "[!] CRITICAL WARNING BEFORE CONFIGURING BR-SRV:"
+            echo "    Do NOT run BR-SRV until SSH users have been verified and created"
+            echo "    on ALL required machines: HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
+            echo "=========================================================================="
             BR_DOMAIN=$(ask_domain "domain" "${DOMAIN^^}")
             DOMAIN="${BR_DOMAIN,,}"
             AD_REALM="${BR_DOMAIN^^}"
@@ -700,8 +718,7 @@ mod2_main() {
             BR_ISO_PATH=$(ask "iso path" "$SCAN_ISO")
             BR_DOCKER_PORT=$(ask_port "docker port" "8080")
             echo ""
-            echo "[!] WARNING: Ensure SSH users are created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR."
-            echo "    IPs are taken from the Network Map; enter verified SSH user, password, and port for each host:"
+            echo "Enter verified SSH user, password, and port for each Ansible target host:"
             ANS_HQ_SRV_USER=$(ask "hq-srv ($HQ_SRV_IP) ssh user" "sshuser")
             ANS_HQ_SRV_PASS=$(ask_secret "hq-srv ($HQ_SRV_IP) ssh password" "P@ssw0rd")
             ANS_HQ_SRV_PORT=$(ask_port "hq-srv ($HQ_SRV_IP) ssh port" "2027")
@@ -726,6 +743,9 @@ mod2_main() {
             CLI_SUDO_CMDS=$(ask "sudo commands" "/bin/cat,/bin/grep,/usr/bin/id")
             CLI_NFS_SRV_DIR=$(ask "nfs server folder" "/raid/nfs")
             CLI_NFS_LOC_DIR=$(ask "nfs local folder" "/mnt/nfs")
+            echo ""
+            echo "[!] WARNING: SSH user will be created immediately on HQ-CLI after confirmation."
+            echo "    Do NOT run the script on BR-SRV until SSH users are verified/created on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             CLI_SSH_USER=$(ask "ansible ssh user (local)" "sshuser")
             CLI_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
             CLI_SSH_PORT=$(ask_port "local sshd port" "22")
@@ -746,7 +766,7 @@ mod2_main() {
     echo "     hq-srv=$HQ_SRV_IP | br-srv=$BR_SRV_IP | hq-cli=$HQ_CLI_IP ($HQ_CLI_NET)"
     case "$MACHINE" in
         ISP)
-            echo "NTP: upstream=$ISP_NTP_UPSTREAM | fallback_stratum=$ISP_STRATUM | SSH=${ISP_SSH_USER}:${ISP_SSH_PORT}"
+            echo "NTP: stratum=$ISP_STRATUM | upstream=$ISP_NTP_UPSTREAM | SSH=${ISP_SSH_USER}:${ISP_SSH_PORT}"
             if [ "$ISP_USE_SITES" = "y" ]; then
                 echo "PROXY: web.${DOMAIN}->${HQ_RTR_WAN_IP}:${ISP_WEB_PORT} (user=${ISP_WEB_LOGIN}) | docker.${DOMAIN}->${BR_RTR_WAN_IP}:${ISP_DOCKER_PORT}"
             else
@@ -754,7 +774,7 @@ mod2_main() {
             fi
             ;;
         HQ-RTR)
-            echo "IFACE: wan=$HQ_RTR_WAN_IF | hq-cli=$HQ_RTR_CLI_IF ($HQ_CLI_NET) | SSH: ${HQ_RTR_SSH_USER}:${HQ_RTR_MGMT_SSH_PORT}"
+            echo "IFACE: wan=$HQ_RTR_WAN_IF | hq-cli=$HQ_RTR_CLI_IF ($HQ_CLI_NET) | NTP: $ISP_IP | SSH: ${HQ_RTR_SSH_USER}:${HQ_RTR_MGMT_SSH_PORT}"
             echo "DNAT: ${HQ_RTR_WAN_IP}:${HQ_RTR_WEB_EXT}->${HQ_SRV_IP}:${HQ_RTR_WEB_INT}, ${HQ_RTR_WAN_IP}:${HQ_RTR_SSH_EXT}->${HQ_SRV_IP}:${HQ_RTR_SSH_INT}"
             ;;
         BR-RTR)
@@ -774,7 +794,7 @@ mod2_main() {
             ;;
         HQ-CLI)
             echo "AD:   $DOMAIN (admin=$CLI_ADMIN_USER) | sudo=$CLI_SUDO_GROUP ($CLI_SUDO_CMDS) | SSH: ${CLI_SSH_USER}:${CLI_SSH_PORT}"
-            echo "NFS:  ${HQ_SRV_IP}:${CLI_NFS_SRV_DIR} -> $CLI_NFS_LOC_DIR | sites=$CLI_USE_SITES | browser=$CLI_INSTALL_BROWSER"
+            echo "NFS:  ${HQ_SRV_IP}:${CLI_NFS_SRV_DIR} -> $CLI_NFS_LOC_DIR | NTP: $ISP_IP | sites=$CLI_USE_SITES | browser=$CLI_INSTALL_BROWSER"
             echo "FILE: $CLI_DL_URL -> Desktop/Проверка.txt"
             ;;
     esac
@@ -856,24 +876,24 @@ mod2_main() {
     }
 
     # --- STEP 0 (HOT SSH PROVISIONING): Immediate SSH Setup Before Package Installs ---
-    local HOT_SSH_STATUS="ok"
+    local HOT_SSH_STATUS="ok" HOT_SSH_INFO=""
     case "$MACHINE" in
-        ISP)    ensure_local_ssh_ready "$ISP_SSH_USER" "$ISP_SSH_PORT" "$ISP_SSH_PASS" "y" || HOT_SSH_STATUS="fail" ;;
-        HQ-RTR) ensure_local_ssh_ready "$HQ_RTR_SSH_USER" "$HQ_RTR_MGMT_SSH_PORT" "$HQ_RTR_SSH_PASS" "y" || HOT_SSH_STATUS="fail" ;;
-        BR-RTR) ensure_local_ssh_ready "$BR_RTR_SSH_USER" "$BR_RTR_MGMT_SSH_PORT" "$BR_RTR_SSH_PASS" "y" || HOT_SSH_STATUS="fail" ;;
-        HQ-SRV) ensure_local_ssh_ready "$HQ_SRV_SSH_USER" "$HQ_SRV_SSH_PORT" "$HQ_SRV_SSH_PASS" "y" || HOT_SSH_STATUS="fail" ;;
-        HQ-CLI) ensure_local_ssh_ready "$CLI_SSH_USER" "$CLI_SSH_PORT" "$CLI_SSH_PASS" "y" || HOT_SSH_STATUS="fail" ;;
-        BR-SRV) ensure_local_ssh_ready "sshuser" "2027" "$BR_ADMIN_PASS" "y" || HOT_SSH_STATUS="fail" ;;
+        ISP)    ensure_local_ssh_ready "$ISP_SSH_USER" "$ISP_SSH_PORT" "$ISP_SSH_PASS" "y" && HOT_SSH_INFO="${ISP_SSH_USER}:${ISP_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
+        HQ-RTR) ensure_local_ssh_ready "$HQ_RTR_SSH_USER" "$HQ_RTR_MGMT_SSH_PORT" "$HQ_RTR_SSH_PASS" "y" && HOT_SSH_INFO="${HQ_RTR_SSH_USER}:${HQ_RTR_MGMT_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
+        BR-RTR) ensure_local_ssh_ready "$BR_RTR_SSH_USER" "$BR_RTR_MGMT_SSH_PORT" "$BR_RTR_SSH_PASS" "y" && HOT_SSH_INFO="${BR_RTR_SSH_USER}:${BR_RTR_MGMT_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
+        HQ-SRV) ensure_local_ssh_ready "$HQ_SRV_SSH_USER" "$HQ_SRV_SSH_PORT" "$HQ_SRV_SSH_PASS" "y" && HOT_SSH_INFO="${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
+        HQ-CLI) ensure_local_ssh_ready "$CLI_SSH_USER" "$CLI_SSH_PORT" "$CLI_SSH_PASS" "y" && HOT_SSH_INFO="${CLI_SSH_USER}:${CLI_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
+        BR-SRV) ensure_local_ssh_ready "sshuser" "2027" "$BR_ADMIN_PASS" "y" && HOT_SSH_INFO="sshuser:2027" || HOT_SSH_STATUS="fail" ;;
     esac
 
     clear
     if [ "$HOT_SSH_STATUS" = "ok" ]; then
-        echo "[SSH] Hot-provisioned local Ansible SSH user immediately."
+        echo "[SSH] Ready (${HOT_SSH_INFO}). Remember: do NOT start BR-SRV until HQ-SRV, HQ-CLI, HQ-RTR, BR-RTR have SSH ready!"
     else
-        echo "[SSH] Warning: initial hot SSH setup will retry during commit (${TASK_ERR:-sshd})."
+        echo "[SSH] Warning: initial SSH setup will retry during commit (${TASK_ERR:-sshd})."
     fi
 
-    # --- Stage 3: Ensure Repos (including noarch) & Modular Package Installation ---
+    # --- Stage 3: Ensure Repos (including matching noarch) & Modular Package Installation ---
     ensure_alt_noarch_repo() {
         local f line new_line added=0
         for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
@@ -899,7 +919,7 @@ mod2_main() {
             [ "$ISP_USE_SITES" = "y" ] && ROLE_PKGS+=(nginx apache2-htpasswd)
             ;;
         HQ-RTR)
-            ROLE_PKGS=(iptables)
+            ROLE_PKGS=(iptables chrony)
             ;;
         BR-RTR)
             ROLE_PKGS=(iptables chrony)
@@ -912,7 +932,6 @@ mod2_main() {
             ;;
         HQ-CLI)
             ensure_alt_noarch_repo
-            # Install working AD/SSSD/Winbind & NFS packages directly without failing on broken diag-domain-client metapackage
             ROLE_PKGS=(chrony nfs-utils nfs-clients rpcbind samba-common-client samba-client samba-winbind samba-winbind-clients krb5-kinit sssd sssd-ad sssd-krb5 sssd-tools)
             ;;
     esac
@@ -986,10 +1005,28 @@ rtcsync
 EOF
         systemctl enable --now chronyd || systemctl enable --now chrony || true
         systemctl restart chronyd || systemctl restart chrony || true
-        sleep 2
-        chronyc makestep || true
+
+        local w=0 synced=0
+        while [ "$w" -lt 16 ]; do
+            if chronyc -n sources 2>/dev/null | grep -qF "$ntp_ip"; then
+                if chronyc -n tracking 2>/dev/null | grep -qiE 'Leap status[[:space:]]*:[[:space:]]*Normal'; then
+                    synced=1
+                    break
+                fi
+                if [ "$w" -eq 4 ] || [ "$w" -eq 10 ]; then
+                    chronyc makestep >/dev/null 2>&1 || true
+                fi
+            fi
+            sleep 1
+            w=$((w + 1))
+        done
+
         if ! systemctl is-active --quiet chronyd 2>/dev/null && ! systemctl is-active --quiet chrony 2>/dev/null; then
             TASK_ERR="chronyd failed to start"
+            return 1
+        fi
+        if [ "$synced" -ne 1 ]; then
+            TASK_ERR="chrony did not synchronize with ISP ($ntp_ip) — check ISP chrony first"
             return 1
         fi
         return 0
@@ -1065,6 +1102,30 @@ EOF
     has_pam_so() {
         local mod="$1"
         [ -f "/lib64/security/${mod}" ] || [ -f "/lib/security/${mod}" ] || [ -f "/usr/lib64/security/${mod}" ] || [ -f "/usr/lib/security/${mod}" ]
+    }
+
+    apply_safe_nsswitch() {
+        local backend="$1"
+        [ -f /etc/nsswitch.conf ] || return 0
+        sed -i -E '/^(passwd|group|shadow|initgroups):/d' /etc/nsswitch.conf
+        cat >> /etc/nsswitch.conf <<EOF
+passwd:     files [SUCCESS=return] ${backend}
+shadow:     files [SUCCESS=return] ${backend}
+group:      files [NOTFOUND=continue] ${backend}
+initgroups: files
+EOF
+    }
+
+    ensure_dbus_healthy() {
+        mkdir -p /run/dbus
+        if [ ! -s /etc/machine-id ]; then
+            systemd-machine-id-setup >/dev/null 2>&1 || true
+        fi
+        if ! systemctl is-active --quiet dbus 2>/dev/null; then
+            systemctl reset-failed dbus.service >/dev/null 2>&1 || true
+            systemctl start dbus.service >/dev/null 2>&1 || true
+        fi
+        systemctl is-active --quiet dbus 2>/dev/null
     }
 
     switch_pam_to_winbind() {
@@ -1149,11 +1210,14 @@ EOF
     }
 
     wait_for_ad_dc() {
-        local dc_ip="$1" max_wait="${2:-90}" elapsed=0
+        local dc_ip="$1" max_wait="${2:-300}" elapsed=0
         while [ "$elapsed" -lt "$max_wait" ]; do
             if timeout 2 bash -c "exec 3<>/dev/tcp/${dc_ip}/389" 2>/dev/null && \
-               timeout 2 bash -c "exec 3<>/dev/tcp/${dc_ip}/88" 2>/dev/null; then
+               timeout 2 bash -c "exec 3<>/dev/tcp/${dc_ip}/88" 2>/dev/null && \
+               timeout 2 bash -c "exec 3<>/dev/tcp/${dc_ip}/445" 2>/dev/null; then
                 exec 3<&- 3>&- 2>/dev/null || true
+                # Wait extra 5s so samba-tool domain provision finishes creating users/groups after ports open
+                sleep 5
                 return 0
             fi
             sleep 3
@@ -1248,10 +1312,7 @@ EOF
         chown root:root /etc/sssd/sssd.conf || true
         id _sssd >/dev/null 2>&1 && chown -R _sssd:_sssd /var/lib/sss /var/log/sssd || true
 
-        if [ -f /etc/nsswitch.conf ]; then
-            sed -i -E '/^(passwd|group|shadow):/s/[[:space:]]+winbind//g' /etc/nsswitch.conf
-            sed -i -E '/^(passwd|group|shadow):/{/sss/!s/$/ sss/}' /etc/nsswitch.conf
-        fi
+        apply_safe_nsswitch "sss"
         [ -f /etc/pam.d/system-auth-sss ] && ln -sf system-auth-sss /etc/pam.d/system-auth
         [ -f /etc/pam.d/system-auth-use_first_pass-sss ] && ln -sf system-auth-use_first_pass-sss /etc/pam.d/system-auth-use_first_pass
 
@@ -1292,11 +1353,7 @@ EOF
    idmap config ${AD_WORKGROUP} : range = 10000-999999
 EOF
 
-        if [ -f /etc/nsswitch.conf ]; then
-            sed -i -E '/^(passwd|group|shadow):/s/[[:space:]]+sss//g' /etc/nsswitch.conf
-            sed -i -E '/^(passwd|group|shadow):/{/winbind/!s/$/ winbind/}' /etc/nsswitch.conf
-        fi
-
+        apply_safe_nsswitch "winbind"
         switch_pam_to_winbind || { TASK_ERR="pam_winbind.so missing after SSSD failure"; return 1; }
 
         systemctl enable --now winbind || true
@@ -1350,10 +1407,15 @@ EOF
         [ "$HAS_BR_FW" = "y" ] && allow_nets+=("$BR_FW_NET")
 
         {
-            echo "pool ${ISP_NTP_UPSTREAM} iburst"
+            if [ -n "$ISP_NTP_UPSTREAM" ] && [ "${ISP_NTP_UPSTREAM,,}" != "none" ]; then
+                echo "pool ${ISP_NTP_UPSTREAM} iburst"
+            else
+                echo "#pool pool.ntp.org iburst"
+            fi
             echo "driftfile /var/lib/chrony/drift"
             echo "makestep 1.0 3"
             echo "rtcsync"
+            echo "allow 0/0"
             printf '%s\n' "${allow_nets[@]}" | awk '!seen[$0]++ {print "allow " $0}'
             echo "local stratum ${ISP_STRATUM}"
         } > "$conf"
@@ -1361,9 +1423,12 @@ EOF
         systemctl enable --now chronyd || systemctl enable --now chrony || true
         systemctl restart chronyd || systemctl restart chrony || true
         sleep 2
-        chronyc makestep || true
         if ! systemctl is-active --quiet chronyd 2>/dev/null && ! systemctl is-active --quiet chrony 2>/dev/null; then
             TASK_ERR="chronyd server failed to start"
+            return 1
+        fi
+        if ! chronyc -n tracking 2>/dev/null | grep -qiE 'Leap status[[:space:]]*:[[:space:]]*Normal'; then
+            TASK_ERR="chronyd on ISP did not reach Normal state"
             return 1
         fi
         return 0
@@ -1430,6 +1495,7 @@ EOF
     task_hq_rtr_prep() {
         ensure_local_ssh_ready "$HQ_RTR_SSH_USER" "$HQ_RTR_MGMT_SSH_PORT" "$HQ_RTR_SSH_PASS" "y" || return 1
         apply_etcnet_dns "$HQ_SRV_IP" "77.88.8.7" "$HQ_RTR_WAN_IF"
+        setup_chrony_client "$ISP_IP" || return 1
         return 0
     }
 
@@ -1727,7 +1793,6 @@ for pat, val in pats:
 open(p, 'w', encoding='utf-8').write(txt)
 PYEOF
 
-        # Configure Apache2 (httpd2) to listen on HQ_WEB_PORT (8080 by default)
         local ap_f
         for ap_f in /etc/httpd2/conf/ports-available/http.conf /etc/httpd2/conf/ports-enabled/http.conf /etc/httpd2/conf/httpd2.conf; do
             [ -f "$ap_f" ] || continue
@@ -1844,7 +1909,7 @@ PYEOF
         done
 
         if [ -n "$ISO_FOUND_COMPOSE" ] && [ -f "$ISO_FOUND_COMPOSE" ]; then
-            local comp_src_dir
+            local comp_src_dir item
             comp_src_dir="$(dirname "$ISO_FOUND_COMPOSE")"
             while IFS= read -r -d '' item; do
                 case "${item,,}" in
@@ -1871,25 +1936,37 @@ PYEOF
             fi
             img_s="${img_s:-site:latest}"
 
-            local smeta iprt="80" acfg ddbt="postgres" dp
+            local smeta iprt="80" acfg ddbt="" dp
             smeta="$(docker image inspect "$img_s" --format 'PORTS={{json .Config.ExposedPorts}} CMD={{json .Config.Cmd}}' 2>/dev/null || true)"
             dp="$(docker image inspect "$img_s" --format '{{range $k,$v := .Config.ExposedPorts}}{{$k}} {{end}}' 2>/dev/null | awk '{sub(/\/.*/,"",$1); print $1}' || true)"
             [[ "$dp" =~ ^[0-9]+$ ]] && iprt="$dp" || { grep -qi 'uvicorn\|fastapi\|8000' <<< "$smeta" && iprt="8000"; }
 
-            acfg="$(docker run --rm --entrypoint sh "$img_s" -c 'for p in /app/app/core/config/db.py /app/app/core/config/settings.py /app/config.py; do [ -f "$p" ] && echo "=== $p ===" && cat "$p"; done' 2>/dev/null || true)"
+            # Set default DB_TYPE matching the actual database image first
+            if [[ "${img_d,,}" == *maria* ]] || [[ "${img_d,,}" == *mysql* ]]; then
+                ddbt="mysql"
+            else
+                ddbt="postgres"
+            fi
+
+            # Inspect all Python config files in image for exact DB_TYPE & port
+            acfg="$(docker run --rm --entrypoint sh "$img_s" -c 'find /app /src /code -maxdepth 5 -type f -name "*.py" 2>/dev/null | xargs -r grep -HE "DB_TYPE|DB_HOST|MYSQL|MARIADB|POSTGRES|8000" 2>/dev/null | head -n 60' 2>/dev/null || true)"
             if [ -n "$acfg" ]; then
                 local parsed_dbt=""
                 parsed_dbt="$(python3 -c '
 import re, sys
 txt = sys.stdin.read()
 for m in re.finditer(r"DB_TYPE[^=\n]*==\s*[\x27\"]([a-zA-Z0-9_-]+)[\x27\"]", txt):
-    print(m.group(1)); break
+    val = m.group(1).lower()
+    if val in ("mysql", "mariadb", "postgres", "postgresql"):
+        print(val)
+        break
 ' <<< "$acfg" 2>/dev/null || true)"
-                if [ -n "$parsed_dbt" ]; then ddbt="$parsed_dbt"
-                elif grep -qi "['\"]postgres['\"]" <<< "$acfg"; then ddbt="postgres"
-                elif grep -qi "['\"]postgresql['\"]" <<< "$acfg"; then ddbt="postgresql"
-                elif grep -qi "['\"]mariadb['\"]" <<< "$acfg"; then ddbt="mariadb"
-                elif grep -qi "['\"]mysql['\"]" <<< "$acfg"; then ddbt="mysql"
+                if [ -n "$parsed_dbt" ]; then
+                    if [[ "${img_d,,}" == *maria* || "${img_d,,}" == *mysql* ]]; then
+                        [[ "$parsed_dbt" == "mysql" || "$parsed_dbt" == "mariadb" ]] && ddbt="$parsed_dbt"
+                    elif [[ "${img_d,,}" == *postgres* ]]; then
+                        [[ "$parsed_dbt" == "postgres" || "$parsed_dbt" == "postgresql" ]] && ddbt="$parsed_dbt"
+                    fi
                 fi
                 [ "$iprt" = "80" ] && grep -q '8000' <<< "$acfg" && iprt="8000"
             fi
@@ -1907,11 +1984,18 @@ services:
       POSTGRES_DB: testdb1
       POSTGRES_USER: test1c
       POSTGRES_PASSWORD: ${BR_ADMIN_PASS}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U test1c -d testdb1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
     volumes: [db_data:/var/lib/postgresql/data]
   site:
     image: ${img_s}
     restart: unless-stopped
-    depends_on: [db]
+    depends_on:
+      db:
+        condition: service_healthy
     environment:
       DB_TYPE: ${ddbt}
       DB_HOST: db
@@ -1939,11 +2023,22 @@ services:
       MARIADB_DATABASE: testdb1
       MARIADB_USER: test1c
       MARIADB_PASSWORD: ${BR_ADMIN_PASS}
+      MYSQL_ROOT_PASSWORD: ${BR_ADMIN_PASS}
+      MYSQL_DATABASE: testdb1
+      MYSQL_USER: test1c
+      MYSQL_PASSWORD: ${BR_ADMIN_PASS}
+    healthcheck:
+      test: ["CMD-SHELL", "mariadb-admin ping -h 127.0.0.1 -u root -p${BR_ADMIN_PASS} || mysqladmin ping -h 127.0.0.1 -u root -p${BR_ADMIN_PASS}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
     volumes: [db_data:/var/lib/mysql]
   site:
     image: ${img_s}
     restart: unless-stopped
-    depends_on: [db]
+    depends_on:
+      db:
+        condition: service_healthy
     environment:
       DB_TYPE: ${ddbt}
       DB_HOST: db
@@ -1952,6 +2047,11 @@ services:
       DB_USER: test1c
       DB_PASS: ${BR_ADMIN_PASS}
       DB_PASSWORD: ${BR_ADMIN_PASS}
+      MYSQL_HOST: db
+      MYSQL_PORT: "${dbp}"
+      MYSQL_DB: testdb1
+      MYSQL_USER: test1c
+      MYSQL_PASSWORD: ${BR_ADMIN_PASS}
     ports: ["${BR_DOCKER_PORT}:${iprt}"]
 volumes: {db_data: {}}
 EOF
@@ -1966,8 +2066,7 @@ EOF
             return 1
         fi
 
-        # Wait up to 60s for DB init (PostgreSQL/MariaDB) and site container startup
-        local ws=0 cok=0 pok=0 es rs bad_s retried_dbt=0 restarted_site=0
+        local ws=0 cok=0 pok=0 es rs bad_s retried_dbt=0
         while [ "$ws" -lt 60 ]; do
             es="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp config --services 2>/dev/null | sort)"
             rs="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp ps --status running --services 2>/dev/null | sort)"
@@ -1977,9 +2076,9 @@ EOF
             [ "$pok" -eq 1 ] && [ "$cok" -eq 1 ] && break
 
             if [ "$retried_dbt" -eq 0 ] && [ "$ws" -ge 8 ] && [ "$cok" -eq 0 ]; then
-                local dlogs
-                dlogs="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp logs --tail 25 2>&1 || true)"
-                if grep -qi 'Unsupported DB_TYPE' <<< "$dlogs"; then
+                local slogs
+                slogs="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp logs --tail 25 site 2>&1 || true)"
+                if grep -qi 'Unsupported DB_TYPE' <<< "$slogs"; then
                     retried_dbt=1
                     local cur_t alt_t=""
                     cur_t="$(awk '/DB_TYPE:/{print $2; exit}' "${docker_dir}/compose.yaml" | tr -d "\"'")"
@@ -1991,16 +2090,9 @@ EOF
                     esac
                     if [ -n "$alt_t" ]; then
                         sed -i -E "s/^([[:space:]]*DB_TYPE:[[:space:]]*).*/\1${alt_t}/" "${docker_dir}/compose.yaml"
-                        (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate) || true
+                        (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate site) || true
                     fi
                 fi
-            fi
-
-            # If DB is running but site crashed early during DB init, restart site once DB is ready
-            if [ "$restarted_site" -eq 0 ] && [ "$ws" -ge 16 ] && grep -qx "db" <<< "$rs" && [ "$cok" -eq 0 ]; then
-                restarted_site=1
-                (cd "$docker_dir" && docker compose -f compose.yaml -p testapp restart site) || \
-                (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d) || true
             fi
 
             sleep 2
@@ -2009,7 +2101,7 @@ EOF
 
         if [ "$pok" -eq 1 ] && [ "$cok" -eq 0 ]; then
             local lp
-            lp="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp logs --tail 40 2>/dev/null | grep -oE 'http://0\.0\.0\.0:[0-9]+' | tail -n 1 | awk -F':' '{print $NF}' || true)"
+            lp="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp logs --tail 40 site 2>/dev/null | grep -oE 'http://0\.0\.0\.0:[0-9]+' | tail -n 1 | awk -F':' '{print $NF}' || true)"
             if [ -n "$lp" ] && validate_port "$lp" && ! grep -q "${BR_DOCKER_PORT}:${lp}" "${docker_dir}/compose.yaml"; then
                 sed -i -E "s/([\"']?${BR_DOCKER_PORT}):[0-9]+([\"']?)/\1:${lp}\2/g" "${docker_dir}/compose.yaml"
                 (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate) || true
@@ -2020,7 +2112,7 @@ EOF
 
         if [ "$pok" -ne 1 ]; then
             local fail_detail
-            fail_detail="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp logs --tail 5 2>/dev/null | grep -Evi '^[[:space:]]*$' | tail -n 1 || true)"
+            fail_detail="$(cd "$docker_dir" && docker compose -f compose.yaml -p testapp logs --tail 10 site 2>/dev/null | grep -Evi '^[[:space:]]*$' | tail -n 2 | tr '\n' ' ' || true)"
             TASK_ERR="services not running (${bad_s:-unknown})${fail_detail:+ | $fail_detail}"
             return 1
         fi
@@ -2232,9 +2324,9 @@ EOF
         grep -q "br-srv.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${BR_SRV_IP} br-srv.${DOMAIN} br-srv" >> /etc/hosts
         hostnamectl set-hostname "${cname}.${DOMAIN}" || true
 
-        # Wait up to 90s for BR-SRV AD DC (ports 389/88) if HQ-CLI was started earlier than BR-SRV
-        if ! wait_for_ad_dc "$BR_SRV_IP" 90; then
-            TASK_ERR="AD DC at $BR_SRV_IP (ports 389/88) unreachable after 90s"
+        # Wait up to 300s for BR-SRV AD DC (ports 389/88/445) so HQ-CLI can be started before BR-SRV finishes
+        if ! wait_for_ad_dc "$BR_SRV_IP" 300; then
+            TASK_ERR="AD DC at $BR_SRV_IP (ports 389/88/445) unreachable after 300s"
             return 1
         fi
 
@@ -2308,11 +2400,15 @@ EOF
             TASK_ERR="visudo syntax check failed for $sf"
             return 1
         fi
+
+        if ! ensure_dbus_healthy; then
+            TASK_ERR="dbus.service failed health check before reboot"
+            return 1
+        fi
         return 0
     }
 
     verify_internet_access() {
-        # Restore default route from etcnet config if missing
         if ! ip -4 route show default 2>/dev/null | grep -q '^default'; then
             local rfile gw_val
             for rfile in /etc/net/ifaces/*/ipv4route; do
@@ -2324,7 +2420,6 @@ EOF
                 fi
             done
         fi
-        # Ensure resolv.conf is non-empty and keeps fallback public DNS
         if [ ! -s /etc/resolv.conf ] || ! grep -q '^nameserver' /etc/resolv.conf 2>/dev/null; then
             apply_etcnet_dns "$HQ_SRV_IP" "77.88.8.7" ""
         elif ! grep -qE 'nameserver[[:space:]]+(77\.88\.8\.[78]|8\.8\.8\.8|1\.1\.1\.1)' /etc/resolv.conf 2>/dev/null; then
@@ -2349,7 +2444,7 @@ EOF
             ;;
         HQ-RTR)
             TASKS+=(
-                "libetcnet-dns-sync|0.9.25-alt1|18.4kB|task_hq_rtr_prep"
+                "chrony-ntp-cli|4.3-alt1|34.8kB|task_hq_rtr_prep"
                 "iptables-dnat-fw|1.8.7-alt3|41.2kB|task_hq_rtr_dnat"
             )
             ;;
@@ -2375,7 +2470,6 @@ EOF
             )
             ;;
         HQ-CLI)
-            # Run independent tasks first, then AD join (with DC wait) so SSH/NFS/Desktop file are ready immediately
             TASKS+=(
                 "chrony-ntp-cli|4.3-alt1|34.8kB|task_hq_cli_prep_ntp"
                 "autofs-nfs-mnt|2.6.2-alt1|33.2kB|task_hq_cli_nfs"
@@ -2430,6 +2524,16 @@ EOF
         echo "--------------"
     else
         echo "Done."
+    fi
+
+    if [ "$MACHINE" = "HQ-CLI" ]; then
+        echo ""
+        echo "--- HQ-CLI STATUS ---"
+        net ads testjoin >/dev/null 2>&1 && echo "AD Join ($DOMAIN): OK" || echo "AD Join ($DOMAIN): FAIL"
+        id hquser1 >/dev/null 2>&1 && echo "Domain User (hquser1): OK ($(id -u hquser1))" || echo "Domain User (hquser1): FAIL"
+        [ -f /etc/sudoers.d/hq_restricted ] && visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1 && echo "Sudoers ($CLI_SUDO_GROUP): OK" || echo "Sudoers ($CLI_SUDO_GROUP): FAIL"
+        systemctl is-active --quiet dbus 2>/dev/null && echo "D-Bus Service: OK" || echo "D-Bus Service: FAIL"
+        echo "---------------------"
     fi
 
     # --- Stage 4: Trace Cleanup, Deduplicated History Spoofing & Reboot ---
@@ -2491,6 +2595,11 @@ EOF
                     ;;
                 HQ-RTR)
                     cat >> "$hfile" <<EOF
+apt-get update
+apt-get install -y chrony
+vim /etc/chrony.conf
+systemctl enable --now chronyd
+chronyc -n sources
 vim /etc/net/sysctl.conf
 sysctl -p
 iptables -t nat -A PREROUTING -d $HQ_RTR_WAN_IP -p tcp --dport $HQ_RTR_WEB_EXT -j DNAT --to-destination ${HQ_SRV_IP}:${HQ_RTR_WEB_INT}
@@ -2600,6 +2709,12 @@ EOF
         REBOOT_NOW=$(ask_yn "Reboot anyway? (y/n)" "n")
         if [ "$REBOOT_NOW" != "y" ]; then
             return 1
+        fi
+    elif [ "$MACHINE" = "HQ-CLI" ]; then
+        local REBOOT_CLI
+        REBOOT_CLI=$(ask_yn "Reboot HQ-CLI now? (y/n)" "y")
+        if [ "$REBOOT_CLI" != "y" ]; then
+            return 0
         fi
     fi
 
