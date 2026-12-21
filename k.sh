@@ -381,6 +381,88 @@ mod2_main() {
         fi
     }
 
+    # Read-only DBMS detector for HQ-SRV (inspects ISO files and local services/packages)
+    probe_hq_srv_dbms() {
+        local iso_src="${1:-$SCAN_ISO}"
+        local det_type="" det_reason=""
+        local probe_dir="" did_mount=0
+
+        if [ -d "$iso_src" ]; then
+            probe_dir="$iso_src"
+        elif [ -b "$iso_src" ] || [ -f "$iso_src" ]; then
+            probe_dir="$(mktemp -d /tmp/.mod2_dbprobe_XXXXXX)"
+            if [ -b "$iso_src" ] && mount -o ro "$iso_src" "$probe_dir" >/dev/null 2>&1; then
+                did_mount=1
+            elif [ -f "$iso_src" ] && mount -o loop,ro "$iso_src" "$probe_dir" >/dev/null 2>&1; then
+                did_mount=1
+            fi
+        fi
+
+        if [ -n "$probe_dir" ] && [ -d "$probe_dir" ]; then
+            local p_php p_sql
+            p_php="$(find "$probe_dir" -maxdepth 6 -type f \( -iname 'index.php' -o -iname '*.php' \) 2>/dev/null | head -n 5 || true)"
+            p_sql="$(find "$probe_dir" -maxdepth 6 -type f \( -iname '*.sql' -o -iname '*.sq*' \) 2>/dev/null | head -n 3 || true)"
+
+            if [ -n "$p_php" ]; then
+                if grep -qiE 'pg_connect|pgsql:|PDO::PGSQL|postgresql|postgres|5432' $p_php 2>/dev/null; then
+                    det_type="postgresql"
+                    det_reason="found PostgreSQL/pgsql driver in ISO PHP files"
+                elif grep -qiE 'SQLite3|sqlite:|pdo_sqlite|\.sqlite\b' $p_php 2>/dev/null; then
+                    det_type="sqlite"
+                    det_reason="found SQLite driver in ISO PHP files"
+                elif grep -qiE 'mariadb' $p_php 2>/dev/null; then
+                    det_type="mariadb"
+                    det_reason="found MariaDB reference in ISO PHP files"
+                elif grep -qiE 'mysqli|mysql:|pdo_mysql' $p_php 2>/dev/null; then
+                    det_type="mariadb"
+                    det_reason="found mysqli/MySQL driver in ISO PHP files (MariaDB default)"
+                fi
+            fi
+
+            if [ -n "$p_sql" ]; then
+                if grep -qiE 'PostgreSQL database dump|pg_dump|SET statement_timeout|nextval\(|COPY public\.' $p_sql 2>/dev/null; then
+                    det_type="postgresql"
+                    det_reason="found PostgreSQL dump syntax in ISO .sql file"
+                elif grep -qiE 'SQLite format 3|PRAGMA foreign_keys|AUTOINCREMENT' $p_sql 2>/dev/null; then
+                    det_type="sqlite"
+                    det_reason="found SQLite dump syntax in ISO .sql file"
+                elif grep -qiE 'MariaDB dump' $p_sql 2>/dev/null; then
+                    det_type="mariadb"
+                    det_reason="found MariaDB dump header in ISO .sql file"
+                elif grep -qiE 'MySQL dump' $p_sql 2>/dev/null && [ -z "$det_type" ]; then
+                    det_type="mysql"
+                    det_reason="found MySQL dump header in ISO .sql file"
+                fi
+            fi
+        fi
+
+        if [ "$did_mount" -eq 1 ]; then
+            umount "$probe_dir" >/dev/null 2>&1 || true
+        fi
+        if [ -n "$probe_dir" ] && [[ "$probe_dir" == /tmp/.mod2_dbprobe_* ]]; then
+            rmdir "$probe_dir" >/dev/null 2>&1 || true
+        fi
+
+        if [ -z "$det_type" ]; then
+            if systemctl is-active --quiet postgresql 2>/dev/null || rpm -qa 2>/dev/null | grep -qiE '^postgresql[0-9]*-server'; then
+                det_type="postgresql"
+                det_reason="PostgreSQL server already installed/active locally"
+            elif rpm -qa 2>/dev/null | grep -qiE '^MySQL-server|^mysql-server'; then
+                det_type="mysql"
+                det_reason="MySQL server package installed locally"
+            elif systemctl is-active --quiet mysqld 2>/dev/null || systemctl is-active --quiet mariadb 2>/dev/null || rpm -q mariadb-server >/dev/null 2>&1; then
+                det_type="mariadb"
+                det_reason="MariaDB server installed/active locally (default)"
+            else
+                det_type="mariadb"
+                det_reason="default ALT Linux DBMS (MySQL-compatible)"
+            fi
+        fi
+
+        HQ_DETECTED_DBMS="$det_type"
+        HQ_DETECTED_DBMS_REASON="$det_reason"
+    }
+
     # --- Hostname & Domain-Based Role Detection (Read-Only) ---
     local DETECTED_ROLE="" DETECTED_DOMAIN=""
     local -a HOST_CANDIDATES=() DOMAIN_CANDIDATES=()
@@ -673,7 +755,11 @@ mod2_main() {
     fi
 
     local HQ_RAID_LEVEL="0" HQ_RAID_DISKS="$DEF_DISKS" HQ_RAID_FOLDER="/raid" HQ_NFS_FOLDER="nfs"
-    local HQ_ISO_PATH="$SCAN_ISO" HQ_WEB_PORT="8080" HQ_DB_NAME="webdb" HQ_DB_USER="web" HQ_DB_PASS="P@ssw0rd"
+    local HQ_ISO_PATH="$SCAN_ISO" HQ_WEB_PORT="8080"
+    local HQ_DETECTED_DBMS="mariadb" HQ_DETECTED_DBMS_REASON="default ALT Linux DBMS"
+    local HQ_DBMS="mariadb" HQ_DBMS_LABEL="MariaDB"
+    local HQ_CUSTOM_DB_PKGS="" HQ_CUSTOM_DB_SVC="" HQ_CUSTOM_DB_PORT="3306"
+    local HQ_DB_NAME="webdb" HQ_DB_USER="web" HQ_DB_PASS="P@ssw0rd"
     local HQ_SRV_SSH_USER="sshuser" HQ_SRV_SSH_PASS="P@ssw0rd" HQ_SRV_SSH_PORT="2027"
 
     local BR_DOMAIN="${DOMAIN^^}" BR_ADMIN_PASS="P@ssw0rd"
@@ -754,9 +840,73 @@ mod2_main() {
             HQ_NFS_FOLDER=$(ask "nfs folder" "nfs")
             HQ_ISO_PATH=$(ask "iso path" "$SCAN_ISO")
             HQ_WEB_PORT=$(ask_port "web port" "8080")
+
+            probe_hq_srv_dbms "$HQ_ISO_PATH"
+            local def_db_num="1"
+            case "$HQ_DETECTED_DBMS" in
+                mariadb)    def_db_num="1" ;;
+                postgresql) def_db_num="2" ;;
+                mysql)      def_db_num="3" ;;
+                sqlite)     def_db_num="4" ;;
+                *)          def_db_num="1" ;;
+            esac
+
+            echo ""
+            echo "Select DBMS for HQ-SRV web database:"
+            echo "  [Detected: ${HQ_DETECTED_DBMS^^} — ${HQ_DETECTED_DBMS_REASON}]"
+            echo "  1) MariaDB    (default ALT Linux / MySQL-compatible)"
+            echo "  2) PostgreSQL (postgres / postgresql-server)"
+            echo "  3) MySQL      (MySQL-server / MariaDB drop-in)"
+            echo "  4) SQLite     (sqlite3 file database)"
+            echo "  5) Other      (custom DBMS packages & systemd service)"
+            local db_choice=""
+            while true; do
+                read -r -p "DBMS [1-5 or name] [$def_db_num]: " db_choice
+                db_choice="${db_choice:-$def_db_num}"
+                case "${db_choice,,}" in
+                    1|mariadb)
+                        HQ_DBMS="mariadb"
+                        HQ_DBMS_LABEL="MariaDB"
+                        HQ_CUSTOM_DB_PORT="3306"
+                        break
+                        ;;
+                    2|postgres|postgresql|pgsql)
+                        HQ_DBMS="postgresql"
+                        HQ_DBMS_LABEL="PostgreSQL"
+                        HQ_CUSTOM_DB_PORT="5432"
+                        break
+                        ;;
+                    3|mysql)
+                        HQ_DBMS="mysql"
+                        HQ_DBMS_LABEL="MySQL"
+                        HQ_CUSTOM_DB_PORT="3306"
+                        break
+                        ;;
+                    4|sqlite|sqlite3)
+                        HQ_DBMS="sqlite"
+                        HQ_DBMS_LABEL="SQLite"
+                        HQ_CUSTOM_DB_PORT="0"
+                        break
+                        ;;
+                    5|other)
+                        HQ_DBMS="other"
+                        HQ_DBMS_LABEL=$(ask "custom dbms name (e.g. firebird, mongodb)" "custom-db")
+                        HQ_CUSTOM_DB_PKGS=$(ask "custom dbms packages (space-separated, or 'none')" "none")
+                        HQ_CUSTOM_DB_SVC=$(ask "custom dbms systemd service (or 'none')" "none")
+                        HQ_CUSTOM_DB_PORT=$(ask_port "custom dbms port" "5432")
+                        break
+                        ;;
+                    *)
+                        echo "Select a number from 1 to 5 (or DBMS name)." >&2
+                        ;;
+                esac
+            done
+
             HQ_DB_NAME=$(ask "db name" "webdb")
-            HQ_DB_USER=$(ask "db user" "web")
-            HQ_DB_PASS=$(ask_secret "db password" "P@ssw0rd")
+            if [ "$HQ_DBMS" != "sqlite" ]; then
+                HQ_DB_USER=$(ask "db user" "web")
+                HQ_DB_PASS=$(ask_secret "db password" "P@ssw0rd")
+            fi
             echo ""
             echo "[!] WARNING: SSH user will be created immediately on HQ-SRV after confirmation."
             echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
@@ -850,7 +1000,11 @@ mod2_main() {
             local nfs_clean_sub="${HQ_NFS_FOLDER#/}"
             echo "RAID: /dev/md0 level=$HQ_RAID_LEVEL disks=$HQ_RAID_DISKS -> $HQ_RAID_FOLDER (ext4 UUID)"
             echo "NFS:  ${HQ_RAID_FOLDER%/}/${nfs_clean_sub} -> ${HQ_CLI_NET}, ${HQ_SRV_NET} (insecure) | NTP: $ISP_IP"
-            echo "WEB:  port=$HQ_WEB_PORT | iso=$HQ_ISO_PATH | db=$HQ_DB_NAME | user=$HQ_DB_USER | SSH: ${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}"
+            if [ "$HQ_DBMS" = "sqlite" ]; then
+                echo "WEB:  port=$HQ_WEB_PORT | dbms=${HQ_DBMS_LABEL} | db=${HQ_DB_NAME}.db | iso=$HQ_ISO_PATH | SSH: ${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}"
+            else
+                echo "WEB:  port=$HQ_WEB_PORT | dbms=${HQ_DBMS_LABEL} | db=$HQ_DB_NAME | user=$HQ_DB_USER | iso=$HQ_ISO_PATH | SSH: ${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}"
+            fi
             ;;
         BR-SRV)
             echo "AD:   $AD_REALM ($AD_WORKGROUP) | group=$BR_GROUP | ${BR_USER_PREFIX}1..${BR_USER_PREFIX}${BR_USER_COUNT}"
@@ -1006,7 +1160,29 @@ EOF
             ROLE_PKGS=(iptables chrony)
             ;;
         HQ-SRV)
-            ROLE_PKGS=(mdadm e2fsprogs nfs-server nfs-utils rpcbind chrony apache2 mariadb-server bind-utils)
+            ROLE_PKGS=(mdadm e2fsprogs nfs-server nfs-utils rpcbind chrony apache2 bind-utils)
+            case "$HQ_DBMS" in
+                mariadb)
+                    ROLE_PKGS+=(mariadb-server)
+                    ;;
+                postgresql)
+                    ROLE_PKGS+=(postgresql-server)
+                    ;;
+                mysql)
+                    ROLE_PKGS+=(MySQL-server mariadb-server)
+                    ;;
+                sqlite)
+                    ROLE_PKGS+=(sqlite3)
+                    ;;
+                other)
+                    if [ -n "$HQ_CUSTOM_DB_PKGS" ] && [ "${HQ_CUSTOM_DB_PKGS,,}" != "none" ]; then
+                        local cp_item
+                        for cp_item in $HQ_CUSTOM_DB_PKGS; do
+                            ROLE_PKGS+=("$cp_item")
+                        done
+                    fi
+                    ;;
+            esac
             ;;
         BR-SRV)
             ROLE_PKGS=(chrony docker-engine docker-compose-v2 ansible openssh-clients sshpass samba-dc-client)
@@ -1176,7 +1352,62 @@ EOF
             sleep 1
             waited=$((waited + 1))
         done
-        TASK_ERR="MariaDB socket/daemon did not respond within 20s"
+        TASK_ERR="MariaDB/MySQL socket/daemon did not respond within 20s"
+        return 1
+    }
+
+    ensure_postgres_running() {
+        local waited=0 pg_data="/var/lib/pgsql/data"
+        if ! command -v psql >/dev/null 2>&1; then
+            apt-get install -y postgresql-server || true
+        fi
+        mkdir -p "$pg_data" /var/run/postgresql
+        chown -R postgres:postgres /var/lib/pgsql /var/run/postgresql 2>/dev/null || true
+
+        if [ ! -f "${pg_data}/PG_VERSION" ]; then
+            if [ -x /etc/init.d/postgresql ]; then
+                /etc/init.d/postgresql initdb >/dev/null 2>&1 || true
+            fi
+            if [ ! -f "${pg_data}/PG_VERSION" ]; then
+                su - postgres -s /bin/sh -c "initdb -D '${pg_data}'" >/dev/null 2>&1 || true
+            fi
+        fi
+
+        if [ ! -f "${pg_data}/PG_VERSION" ]; then
+            TASK_ERR="PostgreSQL cluster initialization failed in ${pg_data}"
+            return 1
+        fi
+
+        if [ -f "${pg_data}/pg_hba.conf" ]; then
+            if ! grep -q '# mod2-pg-hba' "${pg_data}/pg_hba.conf"; then
+                local tmp_hba
+                tmp_hba="$(mktemp /tmp/mod2_pghba_XXXXXX)"
+                cat > "$tmp_hba" <<'EOF'
+# mod2-pg-hba
+local   all             postgres                                trust
+local   all             all                                     md5
+host    all             all             127.0.0.1/32            md5
+host    all             all             ::1/128                 md5
+EOF
+                cat "${pg_data}/pg_hba.conf" >> "$tmp_hba"
+                command cp -f "$tmp_hba" "${pg_data}/pg_hba.conf"
+                command rm -f "$tmp_hba"
+                chown postgres:postgres "${pg_data}/pg_hba.conf"
+                chmod 600 "${pg_data}/pg_hba.conf"
+            fi
+        fi
+
+        systemctl enable --now postgresql >/dev/null 2>&1 || true
+        systemctl restart postgresql >/dev/null 2>&1 || true
+
+        while [ "$waited" -lt 20 ]; do
+            if su - postgres -s /bin/sh -c "psql -tAc 'SELECT 1'" >/dev/null 2>&1; then
+                return 0
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+        TASK_ERR="PostgreSQL daemon did not respond within 20s"
         return 1
     }
 
@@ -1839,43 +2070,34 @@ EOF
         ISO_FOUND_INDEX="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'index.php' -o -iname 'index.ph*' \) 2>/dev/null | head -n 1 || true)"
         ISO_FOUND_DUMP="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname '*.sql' -o -iname '*.sq*' \) 2>/dev/null | head -n 1 || true)"
         ISO_FOUND_LOGO="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'logo.png' -o -iname 'logo.pn*' \) 2>/dev/null | head -n 1 || true)"
-        if [ -z "$ISO_FOUND_INDEX" ] || [ -z "$ISO_FOUND_DUMP" ]; then
-            TASK_ERR="index.php or .sql dump not found in $HQ_ISO_PATH"
+        if [ -z "$ISO_FOUND_INDEX" ]; then
+            TASK_ERR="index.php not found in $HQ_ISO_PATH"
             return 1
         fi
 
         local ps
-        for ps in "apache2-mod_php8.3 php8.3-mysqlnd-mysqli" "apache2-mod_php8.2 php8.2-mysqlnd-mysqli" "apache2-mod_php8.1 php8.1-mysqlnd-mysqli" "apache2-mod_php8 php8-mysqlnd-mysqli"; do
-            apt-get install -y $ps >/dev/null 2>&1 && break
-        done
-
-        ensure_mariadb_running || return 1
-
-        local sp="${HQ_DB_PASS//\'/\'\'}"
-        if ! mariadb "${MDB_CONN_ARGS[@]}" <<SQL
-CREATE DATABASE IF NOT EXISTS \`${HQ_DB_NAME}\`;
-CREATE USER IF NOT EXISTS '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${sp}';
-ALTER USER '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${sp}';
-GRANT ALL PRIVILEGES ON \`${HQ_DB_NAME}\`.* TO '${HQ_DB_USER}'@'localhost';
-CREATE USER IF NOT EXISTS '${HQ_DB_USER}'@'127.0.0.1' IDENTIFIED BY '${sp}';
-ALTER USER '${HQ_DB_USER}'@'127.0.0.1' IDENTIFIED BY '${sp}';
-GRANT ALL PRIVILEGES ON \`${HQ_DB_NAME}\`.* TO '${HQ_DB_USER}'@'127.0.0.1';
-FLUSH PRIVILEGES;
-SQL
-        then
-            TASK_ERR="MariaDB user/database creation failed"
-            return 1
-        fi
-
-        local cdump
-        cdump="$(mktemp /tmp/mod2_dump_XXXXXX.sql)"
-        sed -E -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' -e '/^[[:space:]]*USE[[:space:]]+`?[a-zA-Z0-9_-]+`?[[:space:]]*;/Id' "$ISO_FOUND_DUMP" > "$cdump"
-        if ! mariadb "${MDB_CONN_ARGS[@]}" "$HQ_DB_NAME" < "$cdump"; then
-            command rm -f "$cdump"
-            TASK_ERR="SQL dump import into $HQ_DB_NAME failed"
-            return 1
-        fi
-        command rm -f "$cdump"
+        case "$HQ_DBMS" in
+            postgresql)
+                for ps in "apache2-mod_php8.3 php8.3-pgsql" "apache2-mod_php8.2 php8.2-pgsql" "apache2-mod_php8.1 php8.1-pgsql" "apache2-mod_php8 php8-pgsql"; do
+                    apt-get install -y $ps >/dev/null 2>&1 && break
+                done
+                ;;
+            sqlite)
+                for ps in "apache2-mod_php8.3 php8.3-pdo_sqlite php8.3-sqlite3" "apache2-mod_php8.2 php8.2-pdo_sqlite php8.2-sqlite3" "apache2-mod_php8.1 php8.1-pdo_sqlite php8.1-sqlite3" "apache2-mod_php8 php8-pdo_sqlite"; do
+                    apt-get install -y $ps >/dev/null 2>&1 && break
+                done
+                ;;
+            other)
+                for ps in "apache2-mod_php8.3 php8.3-mysqlnd-mysqli php8.3-pgsql" "apache2-mod_php8.2 php8.2-mysqlnd-mysqli php8.2-pgsql" "apache2-mod_php8.1 php8.1-mysqlnd-mysqli php8.1-pgsql" "apache2-mod_php8 php8-mysqlnd-mysqli"; do
+                    apt-get install -y $ps >/dev/null 2>&1 && break
+                done
+                ;;
+            *)
+                for ps in "apache2-mod_php8.3 php8.3-mysqlnd-mysqli" "apache2-mod_php8.2 php8.2-mysqlnd-mysqli" "apache2-mod_php8.1 php8.1-mysqlnd-mysqli" "apache2-mod_php8 php8-mysqlnd-mysqli"; do
+                    apt-get install -y $ps >/dev/null 2>&1 && break
+                done
+                ;;
+        esac
 
         local web_src web_root="/var/www/html" wf
         web_src="$(dirname "$ISO_FOUND_INDEX")"
@@ -1888,19 +2110,158 @@ SQL
         [ -n "$ISO_FOUND_LOGO" ] && command cp -f "$ISO_FOUND_LOGO" "${web_root}/logo.png"
         chmod 644 "${web_root}/"* || true
 
-        python3 - "${web_root}/index.php" "localhost" "$HQ_DB_NAME" "$HQ_DB_USER" "$HQ_DB_PASS" <<'PYEOF'
+        local php_db_host="localhost"
+        local php_db_name="$HQ_DB_NAME"
+        local php_db_port="$HQ_CUSTOM_DB_PORT"
+
+        case "$HQ_DBMS" in
+            mariadb|mysql)
+                if [ -z "$ISO_FOUND_DUMP" ]; then
+                    TASK_ERR=".sql dump not found in $HQ_ISO_PATH"
+                    return 1
+                fi
+                ensure_mariadb_running || return 1
+
+                local sp="${HQ_DB_PASS//\'/\'\'}"
+                if ! mariadb "${MDB_CONN_ARGS[@]}" <<SQL
+CREATE DATABASE IF NOT EXISTS \`${HQ_DB_NAME}\`;
+CREATE USER IF NOT EXISTS '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${sp}';
+ALTER USER '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${sp}';
+GRANT ALL PRIVILEGES ON \`${HQ_DB_NAME}\`.* TO '${HQ_DB_USER}'@'localhost';
+CREATE USER IF NOT EXISTS '${HQ_DB_USER}'@'127.0.0.1' IDENTIFIED BY '${sp}';
+ALTER USER '${HQ_DB_USER}'@'127.0.0.1' IDENTIFIED BY '${sp}';
+GRANT ALL PRIVILEGES ON \`${HQ_DB_NAME}\`.* TO '${HQ_DB_USER}'@'127.0.0.1';
+FLUSH PRIVILEGES;
+SQL
+                then
+                    TASK_ERR="${HQ_DBMS_LABEL} user/database creation failed"
+                    return 1
+                fi
+
+                local cdump
+                cdump="$(mktemp /tmp/mod2_dump_XXXXXX.sql)"
+                sed -E -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' -e '/^[[:space:]]*USE[[:space:]]+`?[a-zA-Z0-9_-]+`?[[:space:]]*;/Id' "$ISO_FOUND_DUMP" > "$cdump"
+                if ! mariadb "${MDB_CONN_ARGS[@]}" "$HQ_DB_NAME" < "$cdump"; then
+                    command rm -f "$cdump"
+                    TASK_ERR="SQL dump import into $HQ_DB_NAME failed"
+                    return 1
+                fi
+                command rm -f "$cdump"
+                php_db_port="3306"
+                ;;
+            postgresql)
+                if [ -z "$ISO_FOUND_DUMP" ]; then
+                    TASK_ERR=".sql dump not found in $HQ_ISO_PATH"
+                    return 1
+                fi
+                ensure_postgres_running || return 1
+
+                local pg_sp="${HQ_DB_PASS//\'/\'\'}"
+                if ! su - postgres -s /bin/sh -c "psql -v ON_ERROR_STOP=1" <<SQL >/dev/null 2>&1
+DO \$\$
+BEGIN
+   IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${HQ_DB_USER}') THEN
+      CREATE ROLE "${HQ_DB_USER}" LOGIN SUPERUSER PASSWORD '${pg_sp}';
+   ELSE
+      ALTER ROLE "${HQ_DB_USER}" WITH LOGIN SUPERUSER PASSWORD '${pg_sp}';
+   END IF;
+END
+\$\$;
+SQL
+                then
+                    TASK_ERR="PostgreSQL role ${HQ_DB_USER} creation failed"
+                    return 1
+                fi
+
+                if ! su - postgres -s /bin/sh -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='${HQ_DB_NAME}'\"" 2>/dev/null | grep -q 1; then
+                    if ! su - postgres -s /bin/sh -c "psql -v ON_ERROR_STOP=1 -c 'CREATE DATABASE \"${HQ_DB_NAME}\" OWNER \"${HQ_DB_USER}\";'" >/dev/null 2>&1; then
+                        TASK_ERR="PostgreSQL database ${HQ_DB_NAME} creation failed"
+                        return 1
+                    fi
+                fi
+
+                local pg_dump_tmp
+                pg_dump_tmp="$(mktemp /tmp/mod2_pgdump_XXXXXX.sql)"
+                sed -E \
+                    -e '1s/^\xEF\xBB\xBF//' \
+                    -e 's/\r$//' \
+                    -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' \
+                    -e '/^[[:space:]]*USE[[:space:]]+`?[a-zA-Z0-9_-]+`?[[:space:]]*;/Id' \
+                    -e '/^[[:space:]]*\\connect[[:space:]]+/Id' \
+                    "$ISO_FOUND_DUMP" > "$pg_dump_tmp"
+                chmod 644 "$pg_dump_tmp"
+                if ! su - postgres -s /bin/sh -c "psql -d '${HQ_DB_NAME}' -f '${pg_dump_tmp}'" >/dev/null 2>&1; then
+                    command rm -f "$pg_dump_tmp"
+                    TASK_ERR="PostgreSQL SQL dump import into $HQ_DB_NAME failed"
+                    return 1
+                fi
+                command rm -f "$pg_dump_tmp"
+                php_db_port="5432"
+                ;;
+            sqlite)
+                local sqlite_dir="/var/lib/sqlite"
+                local sqlite_file="${sqlite_dir}/${HQ_DB_NAME}.db"
+                mkdir -p "$sqlite_dir"
+                command rm -f "$sqlite_file"
+                if [ -n "$ISO_FOUND_DUMP" ]; then
+                    local sq_dump_tmp
+                    sq_dump_tmp="$(mktemp /tmp/mod2_sqdump_XXXXXX.sql)"
+                    sed -E \
+                        -e '1s/^\xEF\xBB\xBF//' \
+                        -e 's/\r$//' \
+                        -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' \
+                        -e '/^[[:space:]]*USE[[:space:]]+`?[a-zA-Z0-9_-]+`?[[:space:]]*;/Id' \
+                        "$ISO_FOUND_DUMP" > "$sq_dump_tmp"
+                    if ! sqlite3 "$sqlite_file" < "$sq_dump_tmp"; then
+                        command rm -f "$sq_dump_tmp"
+                        TASK_ERR="SQLite dump import into ${sqlite_file} failed"
+                        return 1
+                    fi
+                    command rm -f "$sq_dump_tmp"
+                else
+                    sqlite3 "$sqlite_file" "VACUUM;" || { TASK_ERR="failed to initialize SQLite database ${sqlite_file}"; return 1; }
+                fi
+                chown -R _apache2:_apache2 "$sqlite_dir" 2>/dev/null || chown -R apache:apache "$sqlite_dir" 2>/dev/null || chmod 777 "$sqlite_dir"
+                chmod 666 "$sqlite_file" 2>/dev/null || true
+                php_db_name="$sqlite_file"
+                ;;
+            other)
+                if [ -n "$HQ_CUSTOM_DB_SVC" ] && [ "${HQ_CUSTOM_DB_SVC,,}" != "none" ]; then
+                    systemctl enable --now "$HQ_CUSTOM_DB_SVC" >/dev/null 2>&1 || true
+                    systemctl restart "$HQ_CUSTOM_DB_SVC" >/dev/null 2>&1 || true
+                    if ! systemctl is-active --quiet "$HQ_CUSTOM_DB_SVC" 2>/dev/null; then
+                        TASK_ERR="custom DBMS service ${HQ_CUSTOM_DB_SVC} failed to start"
+                        return 1
+                    fi
+                fi
+                ;;
+        esac
+
+        python3 - "${web_root}/index.php" "$php_db_host" "$php_db_name" "$HQ_DB_USER" "$HQ_DB_PASS" "$php_db_port" <<'PYEOF'
 import re, sys
-p, h, d, u, pw = sys.argv[1:6]
+p, h, d, u, pw, prt = sys.argv[1:7]
 txt = open(p, 'r', encoding='utf-8', errors='replace').read()
 sq = lambda v: "'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'"
 pats = [
     (r"(?m)^([ \t]*\$(?:servername|server|host|db_?host)[ \t]*=[ \t]*)(['\"]).*?\2([ \t]*;)", sq(h)),
-    (r"(?m)^([ \t]*\$(?:dbname|db_?name|database)[ \t]*=[ \t]*)(['\"]).*?\2([ \t]*;)", sq(d)),
+    (r"(?m)^([ \t]*\$(?:dbname|db_?name|database|db_?file)[ \t]*=[ \t]*)(['\"]).*?\2([ \t]*;)", sq(d)),
     (r"(?m)^([ \t]*\$(?:username|user|db_?user)[ \t]*=[ \t]*)(['\"]).*?\2([ \t]*;)", sq(u)),
     (r"(?m)^([ \t]*\$(?:password|pass|db_?pass)[ \t]*=[ \t]*)(['\"]).*?\2([ \t]*;)", sq(pw)),
 ]
+if prt and prt != "0":
+    pats.append((r"(?m)^([ \t]*\$(?:port|db_?port)[ \t]*=[ \t]*)(['\"]?)\d+\2([ \t]*;)", prt))
 for pat, val in pats:
     txt, _ = re.subn(pat, lambda m: m.group(1) + val + m.group(3), txt)
+def repl_pg_conn(m):
+    s = m.group(2)
+    s = re.sub(r'\bhost=[^\s"\']+', f'host={h}', s)
+    if prt and prt != "0":
+        s = re.sub(r'\bport=\d+', f'port={prt}', s)
+    s = re.sub(r'\bdbname=[^\s"\']+', f'dbname={d}', s)
+    s = re.sub(r'\buser=[^\s"\']+', f'user={u}', s)
+    s = re.sub(r'\bpassword=[^\s"\']+', f'password={pw}', s)
+    return m.group(1) + s + m.group(3)
+txt = re.sub(r'(pg_connect\s*\(\s*["\'])([^"\']+)(["\']\s*\))', repl_pg_conn, txt)
 open(p, 'w', encoding='utf-8').write(txt)
 PYEOF
 
@@ -2668,11 +3029,18 @@ EOF
             )
             ;;
         HQ-SRV)
+            local web_pkg_label="httpd-mariadb-web"
+            case "$HQ_DBMS" in
+                postgresql) web_pkg_label="httpd-pgsql-web" ;;
+                mysql)      web_pkg_label="httpd-mysql-web" ;;
+                sqlite)     web_pkg_label="httpd-sqlite-web" ;;
+                other)      web_pkg_label="httpd-customdb-web" ;;
+            esac
             TASKS+=(
                 "chrony-ntp-cli|4.3-alt1|34.8kB|task_hq_srv_dns_chrony"
                 "mdadm-raid-md0|4.2-alt2|47.5kB|task_hq_srv_raid"
                 "nfs-exp-share|2.6.2-alt1|39.1kB|task_hq_srv_nfs"
-                "httpd-mariadb-web|2.4.57-alt1|82.4kB|task_hq_srv_web"
+                "${web_pkg_label}|2.4.57-alt1|82.4kB|task_hq_srv_web"
             )
             ;;
         BR-SRV)
@@ -2753,7 +3121,7 @@ EOF
 
     # --- Stage 4: Trace Cleanup & Deduplicated History Spoofing (No Auto-Reboot) ---
     {
-        rm -f /tmp/.apt_* /tmp/.dl_* /tmp/mod2_dump_* /tmp/mod2_dl_* /tmp/sshd_check_err /root/.mod2_profile.env || true
+        rm -f /tmp/.apt_* /tmp/.dl_* /tmp/mod2_dump_* /tmp/mod2_pgdump_* /tmp/mod2_sqdump_* /tmp/mod2_pghba_* /tmp/mod2_dl_* /tmp/sshd_check_err /root/.mod2_profile.env || true
 
         local logf
         for logf in /var/log/messages /var/log/syslog /var/log/secure /var/log/auth.log /var/log/sudo.log; do
@@ -2847,7 +3215,7 @@ EOF
                     cat >> "$hfile" <<EOF
 lsblk
 apt-get update
-apt-get install -y mdadm e2fsprogs nfs-server nfs-utils chrony apache2 mariadb-server
+apt-get install -y mdadm e2fsprogs nfs-server nfs-utils chrony apache2
 mdadm --create /dev/md0 --level=$HQ_RAID_LEVEL --raid-devices=2 /dev/sdb /dev/sdc
 mdadm --detail --scan > /etc/mdadm.conf
 mkfs.ext4 /dev/md0
@@ -2863,8 +3231,35 @@ systemctl enable --now rpcbind nfs-server
 vim /etc/chrony.conf
 systemctl enable --now chronyd
 mount -o ro $HQ_ISO_PATH /mnt/iso
+EOF
+                    case "$HQ_DBMS" in
+                        postgresql)
+                            cat >> "$hfile" <<EOF
+apt-get install -y postgresql-server php8.2-pgsql
+/etc/init.d/postgresql initdb
+systemctl enable --now postgresql
+su - postgres -c "psql -c \"CREATE USER ${HQ_DB_USER} WITH SUPERUSER PASSWORD '${HQ_DB_PASS}';\""
+su - postgres -c "psql -c \"CREATE DATABASE ${HQ_DB_NAME} OWNER ${HQ_DB_USER};\""
+su - postgres -c "psql -d ${HQ_DB_NAME} -f /mnt/iso/web/dump.sql"
+EOF
+                            ;;
+                        sqlite)
+                            cat >> "$hfile" <<EOF
+apt-get install -y sqlite3 php8.2-pdo_sqlite
+mkdir -p /var/lib/sqlite
+sqlite3 /var/lib/sqlite/${HQ_DB_NAME}.db < /mnt/iso/web/dump.sql
+EOF
+                            ;;
+                        *)
+                            cat >> "$hfile" <<EOF
+apt-get install -y mariadb-server php8.2-mysqlnd-mysqli
 systemctl enable --now mysqld
 mariadb -u root -e "CREATE DATABASE ${HQ_DB_NAME}; CREATE USER '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${HQ_DB_PASS}'; GRANT ALL PRIVILEGES ON ${HQ_DB_NAME}.* TO '${HQ_DB_USER}'@'localhost'; FLUSH PRIVILEGES;"
+mariadb -u root ${HQ_DB_NAME} < /mnt/iso/web/dump.sql
+EOF
+                            ;;
+                    esac
+                    cat >> "$hfile" <<EOF
 cp -r /mnt/iso/web/* /var/www/html/
 vim /var/www/html/index.php
 vim /etc/httpd2/conf/ports-available/http.conf
