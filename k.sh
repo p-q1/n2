@@ -399,6 +399,7 @@ mod2_main() {
 
     for hc_item in "${HOST_CANDIDATES[@]+"${HOST_CANDIDATES[@]}"}"; do
         case "${hc_item,,}" in
+            *br-fw*|*br_fw*)      [ -z "$DETECTED_ROLE" ] && DETECTED_ROLE="BR-FW" ;;
             *isp*)                [ -z "$DETECTED_ROLE" ] && DETECTED_ROLE="ISP" ;;
             *hq-rtr*|*hq_rtr*)    [ -z "$DETECTED_ROLE" ] && DETECTED_ROLE="HQ-RTR" ;;
             *br-rtr*|*br_rtr*)    [ -z "$DETECTED_ROLE" ] && DETECTED_ROLE="BR-RTR" ;;
@@ -446,6 +447,8 @@ mod2_main() {
             DETECTED_ROLE="HQ-SRV"
         elif [ -f /etc/sssd/sssd.conf ] || net ads testjoin >/dev/null 2>&1; then
             DETECTED_ROLE="HQ-CLI"
+        elif ip -o -4 addr show scope global 2>/dev/null | grep -q '192\.168\.30\.'; then
+            DETECTED_ROLE="BR-FW"
         elif [ "${global_if_cnt:-0}" -ge 3 ]; then
             DETECTED_ROLE="ISP"
         elif [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)" = "1" ]; then
@@ -455,6 +458,13 @@ mod2_main() {
                 DETECTED_ROLE="BR-RTR"
             fi
         fi
+    fi
+
+    # --- Immediate Exit for BR-FW (No Changes, No Reboot) ---
+    if [ "$DETECTED_ROLE" = "BR-FW" ]; then
+        echo "[BR-FW] Обнаружена роль BR-FW ($(hostname -f 2>/dev/null || hostname))."
+        echo "[BR-FW] По заданию на этой машине настраивать нечего. Изменения не вносились, перезагрузка не требуется."
+        return 0
     fi
 
     # --- Stage 1: Pre-Flight Local Scan & Short Guide (Read-Only) ---
@@ -511,13 +521,14 @@ mod2_main() {
     echo "Select target machine role:"
     echo "  1) ISP      2) HQ-RTR   3) BR-RTR"
     echo "  4) HQ-SRV   5) BR-SRV   6) HQ-CLI"
+    echo "  7) BR-FW (skip - nothing to configure)"
     while [ -z "$MACHINE" ]; do
         local choice=""
         if [ -n "$DETECTED_ROLE" ]; then
-            read -r -p "Role [1-6 or name] [$DETECTED_ROLE]: " choice
+            read -r -p "Role [1-7 or name] [$DETECTED_ROLE]: " choice
             choice="${choice:-$DETECTED_ROLE}"
         else
-            read -r -p "Role [1-6 or name]: " choice
+            read -r -p "Role [1-7 or name]: " choice
         fi
         case "${choice^^}" in
             1|ISP)    MACHINE="ISP" ;;
@@ -526,8 +537,14 @@ mod2_main() {
             4|HQ-SRV) MACHINE="HQ-SRV" ;;
             5|BR-SRV) MACHINE="BR-SRV" ;;
             6|HQ-CLI) MACHINE="HQ-CLI" ;;
+            7|BR-FW)  MACHINE="BR-FW" ;;
         esac
     done
+
+    if [ "$MACHINE" = "BR-FW" ]; then
+        echo "[BR-FW] По заданию на этой машине настраивать нечего. Изменения не вносились, перезагрузка не требуется."
+        return 0
+    fi
 
     local HAS_BR_FW="y"
     HAS_BR_FW=$(ask_yn "br-fw machine present in topology? (y/n)" "y")
@@ -640,7 +657,8 @@ mod2_main() {
 
     # Role-specific variables & defaults (port 8080 everywhere by default)
     local ISP_NTP_UPSTREAM="none" ISP_STRATUM="7" ISP_USE_SITES="y"
-    local ISP_WEB_PORT="8080" ISP_WEB_LOGIN="WEB" ISP_WEB_PASS="P@ssw0rd" ISP_DOCKER_PORT="8080"
+    local ISP_WEB_LISTEN_PORT="8080" ISP_WEB_UPSTREAM_PORT="8080" ISP_WEB_LOGIN="WEB" ISP_WEB_PASS="P@ssw0rd"
+    local ISP_DOCKER_LISTEN_PORT="8080" ISP_DOCKER_UPSTREAM_PORT="8080"
     local ISP_SSH_USER="net_admin" ISP_SSH_PASS="P@ssw0rd" ISP_SSH_PORT="22"
 
     local HQ_RTR_WEB_EXT="8080" HQ_RTR_WEB_INT="8080" HQ_RTR_SSH_EXT="2027" HQ_RTR_SSH_INT="2027"
@@ -684,10 +702,12 @@ mod2_main() {
             ISP_NTP_UPSTREAM=$(ask "upstream ntp pool ('none' = pure stratum $ISP_STRATUM)" "none")
             ISP_USE_SITES=$(ask_yn "use sites [y/n]" "y")
             if [ "$ISP_USE_SITES" = "y" ]; then
-                ISP_WEB_PORT=$(ask_port "web port" "8080")
+                ISP_WEB_LISTEN_PORT=$(ask_port "web listen port (on ISP)" "8080")
+                ISP_WEB_UPSTREAM_PORT=$(ask_port "web upstream port (to hq-rtr)" "$ISP_WEB_LISTEN_PORT")
                 ISP_WEB_LOGIN=$(ask "web login" "WEB")
                 ISP_WEB_PASS=$(ask_secret "web password" "P@ssw0rd")
-                ISP_DOCKER_PORT=$(ask_port "docker port" "8080")
+                ISP_DOCKER_LISTEN_PORT=$(ask_port "docker listen port (on ISP)" "8080")
+                ISP_DOCKER_UPSTREAM_PORT=$(ask_port "docker upstream port (to br-rtr)" "$ISP_DOCKER_LISTEN_PORT")
             fi
             echo ""
             echo "[!] WARNING: SSH user will be created immediately on ISP after confirmation."
@@ -705,7 +725,7 @@ mod2_main() {
             [ -n "$def_cli_if" ] || def_cli_if="ens21"
             HQ_RTR_CLI_IF=$(ask "hq-cli iface" "$def_cli_if")
             HQ_RTR_WEB_EXT=$(ask_port "web ext port" "8080")
-            HQ_RTR_WEB_INT=$(ask_port "web int port" "8080")
+            HQ_RTR_WEB_INT=$(ask_port "web int port" "$HQ_RTR_WEB_EXT")
             HQ_RTR_SSH_EXT=$(ask_port "ssh ext port (to hq-srv)" "2027")
             HQ_RTR_SSH_INT=$(ask_port "ssh int port (to hq-srv)" "2027")
             echo ""
@@ -717,7 +737,7 @@ mod2_main() {
             ;;
         BR-RTR)
             BR_RTR_DOC_EXT=$(ask_port "docker ext port" "8080")
-            BR_RTR_DOC_INT=$(ask_port "docker int port" "8080")
+            BR_RTR_DOC_INT=$(ask_port "docker int port" "$BR_RTR_DOC_EXT")
             BR_RTR_SSH_EXT=$(ask_port "ssh ext port (to br-srv)" "2027")
             BR_RTR_SSH_INT=$(ask_port "ssh int port (to br-srv)" "2027")
             echo ""
@@ -789,10 +809,10 @@ mod2_main() {
             CLI_NFS_SRV_DIR=$(ask "nfs server folder" "/raid/nfs")
             CLI_NFS_LOC_DIR=$(ask "nfs local folder" "/mnt/nfs")
             echo ""
-            echo "[!] WARNING: SSH user & local login password (P@ssw0rd) will be set immediately."
+            echo "[!] WARNING: Ansible SSH user will be configured immediately (existing local user passwords stay untouched)."
             echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
             CLI_SSH_USER=$(ask "ansible ssh user (local)" "sshuser")
-            CLI_SSH_PASS=$(ask_secret "local & ssh password" "P@ssw0rd")
+            CLI_SSH_PASS=$(ask_secret "ansible ssh password (for $CLI_SSH_USER)" "P@ssw0rd")
             CLI_SSH_PORT=$(ask_port "local sshd port" "22")
             CLI_USE_SITES=$(ask_yn "use sites [y/n]" "y")
             CLI_INSTALL_BROWSER=$(ask_yn "install browser [y/n]" "y")
@@ -813,7 +833,7 @@ mod2_main() {
         ISP)
             echo "NTP: stratum=$ISP_STRATUM | upstream=$ISP_NTP_UPSTREAM | SSH=${ISP_SSH_USER}:${ISP_SSH_PORT}"
             if [ "$ISP_USE_SITES" = "y" ]; then
-                echo "PROXY: web.${DOMAIN}->${HQ_RTR_WAN_IP}:${ISP_WEB_PORT} (user=${ISP_WEB_LOGIN}) | docker.${DOMAIN}->${BR_RTR_WAN_IP}:${ISP_DOCKER_PORT}"
+                echo "PROXY: web.${DOMAIN}:${ISP_WEB_LISTEN_PORT}->${HQ_RTR_WAN_IP}:${ISP_WEB_UPSTREAM_PORT} (user=${ISP_WEB_LOGIN}) | docker.${DOMAIN}:${ISP_DOCKER_LISTEN_PORT}->${BR_RTR_WAN_IP}:${ISP_DOCKER_UPSTREAM_PORT}"
             else
                 echo "PROXY: disabled"
             fi
@@ -838,7 +858,7 @@ mod2_main() {
             echo "ANS:  hq-srv=${ANS_HQ_SRV_USER}@${HQ_SRV_IP}:${ANS_HQ_SRV_PORT}, hq-cli=${ANS_HQ_CLI_USER}@${HQ_CLI_IP}:${ANS_HQ_CLI_PORT}, hq-rtr=${ANS_HQ_RTR_USER}@${HQ_RTR_WAN_IP}:${ANS_HQ_RTR_PORT}, br-rtr=${ANS_BR_RTR_USER}@${BR_RTR_WAN_IP}:${ANS_BR_RTR_PORT}"
             ;;
         HQ-CLI)
-            echo "AD:   $DOMAIN (admin=$CLI_ADMIN_USER) | sudo=$CLI_SUDO_GROUP ($CLI_SUDO_CMDS) | SSH: ${CLI_SSH_USER}:${CLI_SSH_PORT} (local: hq-cli)"
+            echo "AD:   $DOMAIN (admin=$CLI_ADMIN_USER) | sudo=$CLI_SUDO_GROUP ($CLI_SUDO_CMDS) | SSH: ${CLI_SSH_USER}:${CLI_SSH_PORT} (existing user passwords preserved)"
             echo "NFS:  ${HQ_SRV_IP}:${CLI_NFS_SRV_DIR} -> $CLI_NFS_LOC_DIR | NTP: $ISP_IP | sites=$CLI_USE_SITES | browser=$CLI_INSTALL_BROWSER"
             echo "FILE: $CLI_DL_URL -> Desktop/Проверка.txt"
             ;;
@@ -859,13 +879,6 @@ mod2_main() {
     local ISO_FOUND_COMPOSE="" ISO_FOUND_INDEX="" ISO_FOUND_DUMP="" ISO_FOUND_LOGO=""
     local -a MDB_CONN_ARGS=(-u root)
 
-    sync_local_user_password() {
-        local uname="$1" upass="$2"
-        grep -q "^${uname}:" /etc/passwd || return 0
-        usermod -U "$uname" 2>/dev/null || true
-        echo "${uname}:${upass}" | chpasswd 2>/dev/null || true
-    }
-
     ensure_local_ssh_ready() {
         local ssh_user="$1" ssh_port="$2" ssh_pass="${3:-P@ssw0rd}" add_sudo="${4:-y}"
         if ! command -v sshd >/dev/null 2>&1; then
@@ -881,10 +894,6 @@ mod2_main() {
             esac
         fi
         echo "${ssh_user}:${ssh_pass}" | chpasswd || { TASK_ERR="failed to set password for $ssh_user"; return 1; }
-
-        if [ "$MACHINE" = "HQ-CLI" ]; then
-            sync_local_user_password "hq-cli" "$ssh_pass"
-        fi
 
         local u_home
         u_home="$(getent passwd "$ssh_user" | cut -d: -f6)"
@@ -908,6 +917,7 @@ mod2_main() {
         if [ -d "$sshd_drop_dir" ]; then
             cat > "${sshd_drop_dir}/00-mod2-ssh.conf" <<EOF
 Port ${ssh_port}
+UsePAM yes
 PubkeyAuthentication yes
 PasswordAuthentication yes
 EOF
@@ -916,6 +926,9 @@ EOF
             grep -Eq '^[[:space:]]*#?[[:space:]]*Port[[:space:]]+' "$sshd_cfg" \
                 && sed -i -E "s/^[[:space:]]*#?[[:space:]]*Port[[:space:]].*/Port ${ssh_port}/" "$sshd_cfg" \
                 || echo "Port ${ssh_port}" >> "$sshd_cfg"
+            grep -Eq '^[[:space:]]*#?[[:space:]]*UsePAM[[:space:]]+' "$sshd_cfg" \
+                && sed -i -E 's/^[[:space:]]*#?[[:space:]]*UsePAM[[:space:]].*/UsePAM yes/' "$sshd_cfg" \
+                || echo "UsePAM yes" >> "$sshd_cfg"
             grep -Eq '^[[:space:]]*#?[[:space:]]*PubkeyAuthentication[[:space:]]+' "$sshd_cfg" \
                 && sed -i -E 's/^[[:space:]]*#?[[:space:]]*PubkeyAuthentication[[:space:]].*/PubkeyAuthentication yes/' "$sshd_cfg" \
                 || echo "PubkeyAuthentication yes" >> "$sshd_cfg"
@@ -947,7 +960,7 @@ EOF
         HQ-RTR) ensure_local_ssh_ready "$HQ_RTR_SSH_USER" "$HQ_RTR_MGMT_SSH_PORT" "$HQ_RTR_SSH_PASS" "y" && HOT_SSH_INFO="${HQ_RTR_SSH_USER}:${HQ_RTR_MGMT_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
         BR-RTR) ensure_local_ssh_ready "$BR_RTR_SSH_USER" "$BR_RTR_MGMT_SSH_PORT" "$BR_RTR_SSH_PASS" "y" && HOT_SSH_INFO="${BR_RTR_SSH_USER}:${BR_RTR_MGMT_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
         HQ-SRV) ensure_local_ssh_ready "$HQ_SRV_SSH_USER" "$HQ_SRV_SSH_PORT" "$HQ_SRV_SSH_PASS" "y" && HOT_SSH_INFO="${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
-        HQ-CLI) ensure_local_ssh_ready "$CLI_SSH_USER" "$CLI_SSH_PORT" "$CLI_SSH_PASS" "y" && HOT_SSH_INFO="${CLI_SSH_USER}:${CLI_SSH_PORT}, local hq-cli" || HOT_SSH_STATUS="fail" ;;
+        HQ-CLI) ensure_local_ssh_ready "$CLI_SSH_USER" "$CLI_SSH_PORT" "$CLI_SSH_PASS" "y" && HOT_SSH_INFO="${CLI_SSH_USER}:${CLI_SSH_PORT}" || HOT_SSH_STATUS="fail" ;;
         BR-SRV) ensure_local_ssh_ready "sshuser" "2027" "$BR_ADMIN_PASS" "y" && HOT_SSH_INFO="sshuser:2027" || HOT_SSH_STATUS="fail" ;;
     esac
 
@@ -1193,6 +1206,60 @@ EOF
         systemctl is-active --quiet dbus 2>/dev/null
     }
 
+    write_alt_hybrid_pam() {
+        local backend_suffix="$1" ad_pam_mod="$2"
+        local tcb_flag=""
+        [ -d /etc/tcb ] || tcb_flag="shadow "
+
+        local env_line=""
+        has_pam_so "pam_env.so" && env_line=$'auth        required      pam_env.so\n'
+
+        local sess_lines=""
+        has_pam_so "pam_limits.so"    && sess_lines+=$'session     required      pam_limits.so\n'
+        has_pam_so "pam_mkhomedir.so" && sess_lines+=$'session     required      pam_mkhomedir.so skel=/etc/skel umask=0022\n'
+        sess_lines+="session     optional      ${ad_pam_mod}"$'\n'
+        has_pam_so "pam_systemd.so"   && sess_lines+=$'session     optional      pam_systemd.so\n'
+        sess_lines+=$'session     required      pam_permit.so\n'
+
+        cat > "/etc/pam.d/system-auth-${backend_suffix}" <<EOF
+#%PAM-1.0
+${env_line}auth        sufficient    pam_tcb.so ${tcb_flag}fork nullok
+auth        sufficient    ${ad_pam_mod} try_first_pass
+auth        required      pam_deny.so
+
+account     sufficient    pam_tcb.so ${tcb_flag}fork
+account     sufficient    ${ad_pam_mod}
+account     required      pam_deny.so
+
+password    sufficient    ${ad_pam_mod} try_first_pass
+password    sufficient    pam_tcb.so use_authtok ${tcb_flag}fork prefix=\$2y\$ count=8 write_to=tcb
+password    required      pam_deny.so
+
+${sess_lines}
+EOF
+
+        cat > "/etc/pam.d/system-auth-use_first_pass-${backend_suffix}" <<EOF
+#%PAM-1.0
+${env_line}auth        sufficient    pam_tcb.so ${tcb_flag}fork nullok try_first_pass
+auth        sufficient    ${ad_pam_mod} try_first_pass
+auth        required      pam_deny.so
+
+account     sufficient    pam_tcb.so ${tcb_flag}fork
+account     sufficient    ${ad_pam_mod}
+account     required      pam_deny.so
+
+password    sufficient    ${ad_pam_mod} try_first_pass
+password    sufficient    pam_tcb.so use_authtok ${tcb_flag}fork prefix=\$2y\$ count=8 write_to=tcb
+password    required      pam_deny.so
+
+${sess_lines}
+EOF
+
+        ln -sf "system-auth-${backend_suffix}" /etc/pam.d/system-auth
+        ln -sf "system-auth-use_first_pass-${backend_suffix}" /etc/pam.d/system-auth-use_first_pass
+        command -v control >/dev/null 2>&1 && control pam_mkhomedir enabled || true
+    }
+
     switch_pam_to_winbind() {
         if ! has_pam_so "pam_winbind.so"; then
             apt-get install -y /lib64/security/pam_winbind.so || \
@@ -1214,52 +1281,8 @@ WBCONF
         [ -f /etc/pam.d/system-auth-use_first_pass-winbind ] && [ ! -f /etc/pam.d/system-auth-use_first_pass-winbind.orig ] && \
             command cp -f /etc/pam.d/system-auth-use_first_pass-winbind /etc/pam.d/system-auth-use_first_pass-winbind.orig
 
-        local sess_lines=""
-        has_pam_so "pam_limits.so"    && sess_lines+=$'session     required      pam_limits.so\n'
-        has_pam_so "pam_mkhomedir.so" && sess_lines+=$'session     required      pam_mkhomedir.so skel=/etc/skel umask=0022\n'
-        sess_lines+=$'session     optional      pam_winbind.so\n'
-        has_pam_so "pam_systemd.so"   && sess_lines+=$'session     optional      pam_systemd.so\n'
-        sess_lines+=$'session     required      pam_permit.so\n'
+        write_alt_hybrid_pam "winbind" "pam_winbind.so"
 
-        local env_line=""
-        has_pam_so "pam_env.so" && env_line=$'auth        required      pam_env.so\n'
-
-        cat > /etc/pam.d/system-auth-winbind <<EOF
-#%PAM-1.0
-${env_line}auth        sufficient    pam_tcb.so shadow fork nullok
-auth        sufficient    pam_winbind.so try_first_pass
-auth        required      pam_deny.so
-
-account     sufficient    pam_tcb.so shadow fork
-account     sufficient    pam_winbind.so
-account     required      pam_deny.so
-
-password    sufficient    pam_winbind.so try_first_pass
-password    sufficient    pam_tcb.so use_authtok shadow fork prefix=\$2y\$ count=8 write_to=tcb
-password    required      pam_deny.so
-
-${sess_lines}
-EOF
-
-        cat > /etc/pam.d/system-auth-use_first_pass-winbind <<EOF
-#%PAM-1.0
-${env_line}auth        sufficient    pam_tcb.so shadow fork nullok try_first_pass
-auth        sufficient    pam_winbind.so try_first_pass
-auth        required      pam_deny.so
-
-account     sufficient    pam_tcb.so shadow fork
-account     sufficient    pam_winbind.so
-account     required      pam_deny.so
-
-password    sufficient    pam_winbind.so try_first_pass
-password    sufficient    pam_tcb.so use_authtok shadow fork prefix=\$2y\$ count=8 write_to=tcb
-password    required      pam_deny.so
-
-${sess_lines}
-EOF
-
-        ln -sf system-auth-winbind /etc/pam.d/system-auth
-        ln -sf system-auth-use_first_pass-winbind /etc/pam.d/system-auth-use_first_pass
         local p_link p_tgt p_new
         for p_link in /etc/pam.d/system-auth*; do
             [ -L "$p_link" ] || continue
@@ -1269,8 +1292,6 @@ EOF
                 [ -f "/etc/pam.d/${p_new}" ] && ln -sf "$p_new" "$p_link"
             fi
         done
-
-        command -v control >/dev/null 2>&1 && control pam_mkhomedir enabled || true
         return 0
     }
 
@@ -1377,8 +1398,12 @@ EOF
         id _sssd >/dev/null 2>&1 && chown -R _sssd:_sssd /var/lib/sss /var/log/sssd || true
 
         apply_safe_nsswitch "sss"
-        [ -f /etc/pam.d/system-auth-sss ] && ln -sf system-auth-sss /etc/pam.d/system-auth
-        [ -f /etc/pam.d/system-auth-use_first_pass-sss ] && ln -sf system-auth-use_first_pass-sss /etc/pam.d/system-auth-use_first_pass
+        if has_pam_so "pam_sss.so"; then
+            write_alt_hybrid_pam "sss" "pam_sss.so"
+        else
+            [ -f /etc/pam.d/system-auth-sss ] && ln -sf system-auth-sss /etc/pam.d/system-auth
+            [ -f /etc/pam.d/system-auth-use_first_pass-sss ] && ln -sf system-auth-use_first_pass-sss /etc/pam.d/system-auth-use_first_pass
+        fi
 
         systemctl enable --now sssd || true
         systemctl restart sssd || true
@@ -1511,13 +1536,13 @@ EOF
         mkdir -p /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d
         cat > /etc/nginx/sites-available.d/proxy.conf <<EOF
 server {
-    listen 80;
+    listen ${ISP_WEB_LISTEN_PORT};
     server_name web.${DOMAIN};
     auth_basic "Restricted Access";
     auth_basic_user_file /etc/nginx/.htpasswd;
 
     location / {
-        proxy_pass http://${HQ_RTR_WAN_IP}:${ISP_WEB_PORT};
+        proxy_pass http://${HQ_RTR_WAN_IP}:${ISP_WEB_UPSTREAM_PORT};
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1526,11 +1551,11 @@ server {
 }
 
 server {
-    listen 80;
+    listen ${ISP_DOCKER_LISTEN_PORT};
     server_name docker.${DOMAIN};
 
     location / {
-        proxy_pass http://${BR_RTR_WAN_IP}:${ISP_DOCKER_PORT};
+        proxy_pass http://${BR_RTR_WAN_IP}:${ISP_DOCKER_UPSTREAM_PORT};
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1974,7 +1999,6 @@ PYEOF
 
         local used_fallback=0
         if [ -n "$ISO_FOUND_COMPOSE" ] && [ -f "$ISO_FOUND_COMPOSE" ]; then
-            # Primary Real-Exam Path: preserve official compose.yaml & .env, rewrite only host port
             local comp_src_dir item
             comp_src_dir="$(dirname "$ISO_FOUND_COMPOSE")"
             while IFS= read -r -d '' item; do
@@ -2003,7 +2027,6 @@ txt = re.sub(
 open(p, 'w', encoding='utf-8').write(txt)
 PYPORT
         else
-            # Fallback Path (cut-down ISO without compose.yaml)
             used_fallback=1
             [ -d "${ISO_MOUNT}/docker" ] && command cp -a "${ISO_MOUNT}/docker/." "$docker_dir/" 2>/dev/null || true
             local img_s="" img_pg="" img_my="" img_d="" im
@@ -2699,6 +2722,7 @@ EOF
         echo "--- HQ-CLI STATUS ---"
         net ads testjoin >/dev/null 2>&1 && echo "AD Join ($DOMAIN): OK" || echo "AD Join ($DOMAIN): FAIL"
         id hquser1 >/dev/null 2>&1 && echo "Domain User (hquser1): OK ($(id -u hquser1))" || echo "Domain User (hquser1): FAIL"
+        id "$CLI_SSH_USER" >/dev/null 2>&1 && echo "Ansible SSH User ($CLI_SSH_USER): OK (port $CLI_SSH_PORT)" || echo "Ansible SSH User ($CLI_SSH_USER): FAIL"
         [ -f /etc/sudoers.d/hq_restricted ] && visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1 && echo "Sudoers ($CLI_SUDO_GROUP): OK" || echo "Sudoers ($CLI_SUDO_GROUP): FAIL"
         systemctl is-active --quiet dbus 2>/dev/null && echo "D-Bus Service: OK" || echo "D-Bus Service: FAIL"
         echo "---------------------"
@@ -2711,7 +2735,7 @@ EOF
         local logf
         for logf in /var/log/messages /var/log/syslog /var/log/secure /var/log/auth.log /var/log/sudo.log; do
             if [ -f "$logf" ]; then
-                sed -i -E '/(curl|clck\.ru|mod2|k\(4\)|githubusercontent|source[[:space:]]+<\(|bash[[:space:]]+<)/d' "$logf" || true
+                sed -i -E '/(curl|clck\.ru|mod2|k\([0-9]+\)|githubusercontent|source[[:space:]]+<\(|bash[[:space:]]+<)/d' "$logf" || true
             fi
         done
 
@@ -2734,7 +2758,7 @@ EOF
         for hfile in "${HIST_TARGETS[@]}"; do
             mkdir -p "$(dirname "$hfile")"
             if [ -f "$hfile" ]; then
-                sed -i -E '/(curl|clck\.ru|mod2|k\(4\)|githubusercontent|source[[:space:]]+<\(|bash[[:space:]]+<)/d' "$hfile" || true
+                sed -i -E '/(curl|clck\.ru|mod2|k\([0-9]+\)|githubusercontent|source[[:space:]]+<\(|bash[[:space:]]+<)/d' "$hfile" || true
                 sed -i '/^# mod2-session$/,$d' "$hfile" || true
             else
                 : > "$hfile"
