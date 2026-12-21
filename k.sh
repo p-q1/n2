@@ -938,6 +938,9 @@ EOF
             if grep -Eq '^[[:space:]]*AllowUsers[[:space:]]+' "$sshd_cfg" && ! grep -Eq "^[[:space:]]*AllowUsers[[:space:]].*\b${ssh_user}\b" "$sshd_cfg"; then
                 sed -i -E "s/^([[:space:]]*AllowUsers[[:space:]]+.*)/\1 ${ssh_user}/" "$sshd_cfg"
             fi
+            if grep -Eq '^[[:space:]]*AllowGroups[[:space:]]+' "$sshd_cfg" && ! grep -Eq '^[[:space:]]*AllowGroups[[:space:]].*\bwheel\b' "$sshd_cfg"; then
+                sed -i -E 's/^([[:space:]]*AllowGroups[[:space:]]+.*)/\1 wheel/' "$sshd_cfg"
+            fi
         fi
 
         if ! sshd -t 2>/dev/null; then
@@ -1185,10 +1188,14 @@ EOF
     apply_safe_nsswitch() {
         local backend="$1"
         [ -f /etc/nsswitch.conf ] || return 0
+        local shadow_line="shadow:     files [SUCCESS=return] ${backend}"
+        if [ -f /lib64/libnss_tcb.so.2 ] || [ -f /lib/libnss_tcb.so.2 ] || [ -d /etc/tcb ]; then
+            shadow_line="shadow:     tcb files [SUCCESS=return] ${backend}"
+        fi
         sed -i -E '/^(passwd|group|shadow|initgroups):/d' /etc/nsswitch.conf
         cat >> /etc/nsswitch.conf <<EOF
 passwd:     files [SUCCESS=return] ${backend}
-shadow:     files [SUCCESS=return] ${backend}
+${shadow_line}
 group:      files [NOTFOUND=continue] ${backend}
 initgroups: files
 EOF
@@ -1208,8 +1215,6 @@ EOF
 
     write_alt_hybrid_pam() {
         local backend_suffix="$1" ad_pam_mod="$2"
-        local tcb_flag=""
-        [ -d /etc/tcb ] || tcb_flag="shadow "
 
         local env_line=""
         has_pam_so "pam_env.so" && env_line=$'auth        required      pam_env.so\n'
@@ -1223,16 +1228,16 @@ EOF
 
         cat > "/etc/pam.d/system-auth-${backend_suffix}" <<EOF
 #%PAM-1.0
-${env_line}auth        sufficient    pam_tcb.so ${tcb_flag}fork nullok
+${env_line}auth        sufficient    pam_tcb.so shadow fork nullok
 auth        sufficient    ${ad_pam_mod} try_first_pass
 auth        required      pam_deny.so
 
-account     sufficient    pam_tcb.so ${tcb_flag}fork
+account     sufficient    pam_tcb.so shadow fork
 account     sufficient    ${ad_pam_mod}
 account     required      pam_deny.so
 
 password    sufficient    ${ad_pam_mod} try_first_pass
-password    sufficient    pam_tcb.so use_authtok ${tcb_flag}fork prefix=\$2y\$ count=8 write_to=tcb
+password    sufficient    pam_tcb.so use_authtok shadow fork prefix=\$2y\$ count=8 write_to=tcb
 password    required      pam_deny.so
 
 ${sess_lines}
@@ -1240,16 +1245,16 @@ EOF
 
         cat > "/etc/pam.d/system-auth-use_first_pass-${backend_suffix}" <<EOF
 #%PAM-1.0
-${env_line}auth        sufficient    pam_tcb.so ${tcb_flag}fork nullok try_first_pass
+${env_line}auth        sufficient    pam_tcb.so shadow fork nullok try_first_pass
 auth        sufficient    ${ad_pam_mod} try_first_pass
 auth        required      pam_deny.so
 
-account     sufficient    pam_tcb.so ${tcb_flag}fork
+account     sufficient    pam_tcb.so shadow fork
 account     sufficient    ${ad_pam_mod}
 account     required      pam_deny.so
 
 password    sufficient    ${ad_pam_mod} try_first_pass
-password    sufficient    pam_tcb.so use_authtok ${tcb_flag}fork prefix=\$2y\$ count=8 write_to=tcb
+password    sufficient    pam_tcb.so use_authtok shadow fork prefix=\$2y\$ count=8 write_to=tcb
 password    required      pam_deny.so
 
 ${sess_lines}
@@ -1313,9 +1318,18 @@ WBCONF
 
     ensure_ad_daemon_ready() {
         local sample_user="${1:-hquser1}"
-        if (systemctl is-active --quiet sssd 2>/dev/null || systemctl is-active --quiet winbind 2>/dev/null) \
+        if systemctl is-active --quiet sssd 2>/dev/null \
             && id "$sample_user" >/dev/null 2>&1 \
             && [ "$(su - "$sample_user" -c 'whoami' 2>/dev/null || true)" = "$sample_user" ]; then
+            apply_safe_nsswitch "sss"
+            has_pam_so "pam_sss.so" && write_alt_hybrid_pam "sss" "pam_sss.so"
+            return 0
+        fi
+        if systemctl is-active --quiet winbind 2>/dev/null \
+            && id "$sample_user" >/dev/null 2>&1 \
+            && [ "$(su - "$sample_user" -c 'whoami' 2>/dev/null || true)" = "$sample_user" ]; then
+            apply_safe_nsswitch "winbind"
+            switch_pam_to_winbind || true
             return 0
         fi
 
@@ -2723,6 +2737,7 @@ EOF
         net ads testjoin >/dev/null 2>&1 && echo "AD Join ($DOMAIN): OK" || echo "AD Join ($DOMAIN): FAIL"
         id hquser1 >/dev/null 2>&1 && echo "Domain User (hquser1): OK ($(id -u hquser1))" || echo "Domain User (hquser1): FAIL"
         id "$CLI_SSH_USER" >/dev/null 2>&1 && echo "Ansible SSH User ($CLI_SSH_USER): OK (port $CLI_SSH_PORT)" || echo "Ansible SSH User ($CLI_SSH_USER): FAIL"
+        grep -q 'pam_tcb\.so shadow' /etc/pam.d/system-auth 2>/dev/null && echo "Local TCB Auth: OK" || echo "Local TCB Auth: FAIL"
         [ -f /etc/sudoers.d/hq_restricted ] && visudo -cf /etc/sudoers.d/hq_restricted >/dev/null 2>&1 && echo "Sudoers ($CLI_SUDO_GROUP): OK" || echo "Sudoers ($CLI_SUDO_GROUP): FAIL"
         systemctl is-active --quiet dbus 2>/dev/null && echo "D-Bus Service: OK" || echo "D-Bus Service: FAIL"
         echo "---------------------"
